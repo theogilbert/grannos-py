@@ -21,6 +21,8 @@ from .protocol import (
     DescribeResult,
     DownloadResult,
     DriverHelpResult,
+    Event,
+    EventCallback,
     ExecuteHistogramResult,
     ExecuteReadResult,
     ExecuteWriteResult,
@@ -49,9 +51,12 @@ class Connection:
         driver: CachingDriver,
         max_concurrency: int,
         timeout: float,
+        send_event: EventCallback | None = None,
     ) -> None:
         self.id = id
         self.driver = driver
+        self._send_event = send_event
+        """Pushes the idle_timeout event to the client; None to stay silent."""
 
         self._idle_timer: IdleTimer | None = None
         """Idle timeout watchdog; None when idle timeout is disabled (timeout=0)."""
@@ -82,6 +87,13 @@ class Connection:
     async def _on_idle_expire(self, timeout: float) -> None:
         logger.info(f"Connection {self.id} idle for {timeout}s — closing")
         await self.driver.disconnect()
+        if self._send_event:
+            await self._send_event(
+                Event(
+                    event="idle_timeout",
+                    params={"connection_id": self.id, "idle_timeout": timeout},
+                )
+            )
 
 
 class DispatchError(Exception):
@@ -94,10 +106,17 @@ class ConnectionStore:
     Args:
         cache_dir: Directory for persisting explore caches between sessions.
         max_concurrency: Maximum concurrent requests per connection.
+        send_event: Pushes unsolicited events (e.g. idle_timeout) to the client.
     """
 
-    def __init__(self, cache_dir: pathlib.Path, max_concurrency: int) -> None:
+    def __init__(
+        self,
+        cache_dir: pathlib.Path,
+        max_concurrency: int,
+        send_event: EventCallback | None = None,
+    ) -> None:
         self._connections: dict[str, Connection] = {}
+        self._send_event = send_event
         self._max_concurrency = max_concurrency
         self._cache_dir = cache_dir
         self._next_id = 0
@@ -117,6 +136,7 @@ class ConnectionStore:
             CachingDriver(driver, cache),
             self._max_concurrency,
             effective_timeout,
+            self._send_event,
         )
         self._connections[conn_id] = conn
         return conn
@@ -138,6 +158,7 @@ class Dispatcher:
         cache_dir: Directory for persisting explore caches.
         max_concurrency: Maximum concurrent requests allowed per connection.
         column_sample_size: Number of distinct non-null values sampled per column in describe results.
+        send_event: Pushes unsolicited events (e.g. idle_timeout) to the client.
     """
 
     def __init__(
@@ -145,8 +166,9 @@ class Dispatcher:
         cache_dir: pathlib.Path,
         driver_settings: DriverSettings,
         max_concurrency: int = 1,
+        send_event: EventCallback | None = None,
     ) -> None:
-        self._store = ConnectionStore(cache_dir, max_concurrency)
+        self._store = ConnectionStore(cache_dir, max_concurrency, send_event)
         self._driver_settings = driver_settings
         self._conn_handlers = self._build_conn_handlers()
 

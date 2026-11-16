@@ -67,6 +67,7 @@ class Server:
             max_concurrency=max_concurrency,
             cache_dir=cache_dir,
             driver_settings=driver_settings,
+            send_event=self._send,
         )
         self._out = stdout
         self._stdin = stdin

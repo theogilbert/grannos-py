@@ -10,6 +10,7 @@ from grannos.dispatcher import Connection, Dispatcher, DispatchError, IdleTimer
 from grannos.drivers.base import ConnectionLostError, DriverError, DriverSettings
 from grannos.protocol import (
     PROTOCOL_VERSION,
+    Event,
     CapabilitiesResult,
     ConnectResult,
     DriverHelpResult,
@@ -1056,6 +1057,29 @@ class TestIdleTimeout:
         )
         await asyncio.sleep(0.15)
         mock_driver.disconnect.assert_awaited_once()
+
+    async def test_idle_timeout_sends_event(
+        self, tmp_path: pathlib.Path, mock_driver: AsyncMock
+    ) -> None:
+        events: list[Event] = []
+
+        async def send_event(event: Event) -> None:
+            events.append(event)
+
+        disp = Dispatcher(
+            driver_settings=DriverSettings(), cache_dir=tmp_path, send_event=send_event
+        )
+        r = await disp.dispatch(
+            Method.CONNECT, {"driver": "mock", "idle_timeout": 0.05}, noop_progress
+        )
+        assert isinstance(r, ConnectResult)
+        await asyncio.sleep(0.15)
+        assert events == [
+            Event(
+                event="idle_timeout",
+                params={"connection_id": r.connection_id, "idle_timeout": 0.05},
+            )
+        ]
 
     async def test_timer_resets_on_request(
         self, dispatcher: Dispatcher, mock_driver: AsyncMock

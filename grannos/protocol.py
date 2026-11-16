@@ -4,6 +4,7 @@ Wire format: newline-delimited JSON (one message per line).
 Request  (client → server): {id: int, method: str, params: dict}
 Response (server → client): {id: int, result: any, error: str|None}
 Progress (server → client): {id: int, progress: {status: str, message: str}}
+Event    (server → client): {event: str, params: dict}  — unsolicited, no id
 """
 
 import json
@@ -19,7 +20,7 @@ from uuid import UUID
 logger = logging.getLogger(__name__)
 
 
-PROTOCOL_VERSION = "1.1"
+PROTOCOL_VERSION = "1.2"
 """Wire-protocol version this server implements, as ``"<major>.<minor>"``.
 
 Bump ``major`` for changes that break existing clients (removed/renamed
@@ -92,6 +93,16 @@ class Progress:
     """Matches the originating request id."""
     progress: ProgressDetail
     """Status update payload."""
+
+
+@dataclass
+class Event:
+    """Unsolicited server → client notification, not tied to any request."""
+
+    event: str
+    """Event name (e.g. ``"idle_timeout"``)."""
+    params: dict[str, Any]
+    """Event-specific payload."""
 
 
 class NodeType(StrEnum):
@@ -858,7 +869,11 @@ driver's ``SESSION_PARAMS`` declare, so there is no fixed dataclass to give it.
 """
 
 
-Response = Result | Progress | ExploreItem
+Response = Result | Progress | Event | ExploreItem
+
+
+EventCallback = Callable[[Event], Awaitable[None]]
+"""Async callback the dispatcher uses to push an unsolicited Event to the client."""
 
 
 ProgressCallback = Callable[[str, str], Awaitable[None]]
