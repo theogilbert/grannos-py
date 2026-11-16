@@ -88,7 +88,15 @@ class ElasticsearchDriver(ElasticsearchMeta, BaseDriver):
     async def create(
         cls, params: dict[str, Any], settings: DriverSettings
     ) -> "ElasticsearchDriver":
-        return cls(params, cls._open(params), settings)
+        driver = cls(params, cls._open(params), settings)
+        # The client connects lazily: without a request, a wrong host or a
+        # rejected password would only surface on the first query.
+        try:
+            await driver._verify()
+        except BaseException:
+            await driver.disconnect()
+            raise
+        return driver
 
     @staticmethod
     def _open(params: dict[str, Any]) -> elasticsearch.AsyncElasticsearch:
@@ -109,6 +117,22 @@ class ElasticsearchDriver(ElasticsearchMeta, BaseDriver):
 
     async def disconnect(self) -> None:
         await self._client.close()
+
+    async def _verify(self) -> None:
+        """Send `GET /`, the lightest request the server authenticates.
+
+        A 403 still passes: the credentials were accepted, the user merely
+        lacks the `monitor` cluster privilege the root endpoint wants — which
+        a user granted only index privileges does not need for querying.
+        """
+        log_query(logger, "info")
+        try:
+            await self._client.info()
+        except elasticsearch.AuthorizationException:
+            pass
+        except Exception as exc:
+            raise DriverError(str(exc)) from exc
+        self._ever_connected = True
 
     async def execute(self, query: str, binds: list[Any]) -> ReadResult | WriteResult:
         try:

@@ -28,8 +28,26 @@ from grannos.protocol import (
 
 async def _hosts(params: dict) -> list[str]:
     with patch("elasticsearch.AsyncElasticsearch") as mock_cls:
+        mock_cls.return_value = _ping_client()
         await ElasticsearchDriver.create(params, DriverSettings())
         return mock_cls.call_args.kwargs["hosts"]
+
+
+def _ping_client(side_effect: BaseException | None = None) -> MagicMock:
+    client = MagicMock()
+    client.info = AsyncMock(side_effect=side_effect)
+    client.close = AsyncMock()
+    return client
+
+
+def _api_error(
+    cls: type[elasticsearch.ApiError], status: int
+) -> elasticsearch.ApiError:
+    return cls(
+        "security_exception",
+        SimpleNamespace(status=status),  # ty: ignore[invalid-argument-type]
+        None,
+    )
 
 
 def _driver_with_response(response: object) -> ElasticsearchDriver:
@@ -51,6 +69,34 @@ class TestOpen:
         assert await _hosts({"host": "myhost", "port": 9200, "protocol": "https"}) == [
             "https://myhost:9200"
         ]
+
+
+class TestVerifyOnCreate:
+    async def test_create_sends_an_authenticated_request(self) -> None:
+        client = _ping_client()
+        with patch("elasticsearch.AsyncElasticsearch", return_value=client):
+            await ElasticsearchDriver.create({"host": "h"}, DriverSettings())
+        client.info.assert_awaited_once()
+
+    async def test_create_fails_and_closes_on_rejected_credentials(self) -> None:
+        client = _ping_client(_api_error(elasticsearch.AuthenticationException, 401))
+        with patch("elasticsearch.AsyncElasticsearch", return_value=client):
+            with pytest.raises(DriverError, match="security_exception"):
+                await ElasticsearchDriver.create({"host": "h"}, DriverSettings())
+        client.close.assert_awaited_once()
+
+    async def test_create_fails_on_unreachable_server(self) -> None:
+        client = _ping_client(elasticsearch.ConnectionError("refused"))
+        with patch("elasticsearch.AsyncElasticsearch", return_value=client):
+            with pytest.raises(DriverError, match="Connection error"):
+                await ElasticsearchDriver.create({"host": "h"}, DriverSettings())
+        client.close.assert_awaited_once()
+
+    async def test_forbidden_still_proves_authentication(self) -> None:
+        client = _ping_client(_api_error(elasticsearch.AuthorizationException, 403))
+        with patch("elasticsearch.AsyncElasticsearch", return_value=client):
+            await ElasticsearchDriver.create({"host": "h"}, DriverSettings())
+        client.close.assert_not_awaited()
 
 
 class TestParseBody:
