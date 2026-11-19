@@ -11,7 +11,7 @@ import json
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from typing import Any
@@ -901,7 +901,13 @@ def json_default(obj: Any) -> Any:
         return float(obj)
     if isinstance(obj, UUID):
         return str(obj)
-    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+    if isinstance(obj, timedelta):
+        return str(obj)
+    if isinstance(obj, (set, frozenset)):
+        return list(obj)
+    # Anything else a driver hands back (an IP address, a range, a driver-specific
+    # value object) is shown as its text, rather than failing the whole response.
+    return str(obj)
 
 
 def encode(msg: Response) -> bytes:

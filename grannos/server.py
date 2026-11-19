@@ -155,7 +155,16 @@ class Server:
         except Exception:
             logger.exception(f"Unhandled error for request {req.id}")
             response = Result(id=req.id, result=None, error="internal error")
-        await self._send(response)
+        try:
+            await self._send(response)
+        except Exception as exc:
+            # The client waits on every request id until it gets an answer, so a
+            # result that cannot be encoded must still be answered, or the request
+            # shows as running forever — and, its task being gone, cannot be cancelled.
+            logger.exception(f"Could not encode response for request {req.id}")
+            await self._send(
+                Result(id=req.id, result=None, error=f"Could not encode result: {exc}")
+            )
 
     async def _handle_cancel(self, req: Request) -> None:
         target_id = req.params.get("request_id")

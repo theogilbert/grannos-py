@@ -255,3 +255,26 @@ class TestCancel:
         }
         assert messages[1]["error"] == "cancelled"
         assert messages[2] == {"id": 2, "result": {"ok": True}, "error": None}
+
+
+class TestUnencodableResult:
+    async def test_request_is_answered_with_an_error_when_its_result_cannot_be_encoded(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        async def bad_dispatch(
+            self_d: Dispatcher, method: object, params: object, send_progress: object
+        ) -> dict:
+            return {("tuple", "key"): 1}  # json.dumps rejects non-str keys
+
+        with patch.object(Dispatcher, "dispatch", bad_dispatch):
+            out = await _run_server(
+                tmp_path,
+                _req(
+                    id=1, method="execute", params={"connection_id": "0", "query": "q"}
+                ),
+            )
+
+        msg = json.loads(out.getvalue())
+        assert msg["id"] == 1
+        assert msg["result"] is None
+        assert msg["error"].startswith("Could not encode result:")

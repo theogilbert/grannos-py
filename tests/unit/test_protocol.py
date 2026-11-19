@@ -1,5 +1,5 @@
 import json
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from uuid import UUID
 
@@ -110,9 +110,17 @@ class TestEncode:
         data = encode(Result(id=1, result={"v": Decimal("3.14")}, error=None))
         assert json.loads(data)["result"]["v"] == pytest.approx(3.14)
 
-    def test_should_raise_for_unhandled_type(self) -> None:
-        with pytest.raises(TypeError, match="not JSON serializable"):
-            encode(Result(id=1, result={"v": object()}, error=None))
+    def test_should_serialise_timedelta_as_string(self) -> None:
+        data = encode(Result(id=1, result={"v": timedelta(days=1)}, error=None))
+        assert json.loads(data)["result"]["v"] == "1 day, 0:00:00"
+
+    def test_should_fall_back_to_str_for_unhandled_type(self) -> None:
+        class Opaque:
+            def __str__(self) -> str:
+                return "opaque"
+
+        data = encode(Result(id=1, result={"v": Opaque()}, error=None))
+        assert json.loads(data)["result"]["v"] == "opaque"
 
     def test_should_serialise_special_float_as_tagged_object(self) -> None:
         data = encode(Result(id=1, result={"v": SpecialFloat(text="NaN")}, error=None))
