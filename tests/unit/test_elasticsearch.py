@@ -1102,6 +1102,22 @@ class TestExploreTree:
             ("indices", "group", True),
         ]
 
+    @pytest.mark.parametrize("mode", ["lucene", "es_console", "esql"])
+    async def test_tree_is_the_same_whatever_the_query_language(
+        self, mode: str
+    ) -> None:
+        # The language only picks the grammar and file type, never the tree.
+        _, client = self._driver()
+        driver = ElasticsearchDriver({"query_mode": mode}, client, DriverSettings())
+        assert [i.name for i in await driver.explore_list([])] == [
+            "aliases",
+            "indices",
+        ]
+        assert [i.name for i in await driver.explore_list(["indices", "orders"])] == [
+            "mappings",
+            "aliases",
+        ]
+
     async def test_indices_group_hides_system_indices(self) -> None:
         driver, _ = self._driver()
         items = await driver.explore_list(["indices"])
