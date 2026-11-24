@@ -57,6 +57,13 @@ _ESQL_HISTOGRAM_LIMIT = 1000
 logger = logging.getLogger(__name__)
 
 
+_ALIASES = "aliases"
+"""Top-level group of the explore tree holding every alias."""
+
+_INDICES = "indices"
+"""Top-level group of the explore tree holding every index."""
+
+
 class ElasticsearchDriver(ElasticsearchMeta, BaseDriver):
     """Elasticsearch driver backed by the official elasticsearch-py client.
 
@@ -67,10 +74,13 @@ class ElasticsearchDriver(ElasticsearchMeta, BaseDriver):
     """
 
     FIND_PATHS = {
-        NodeType.INDEX: [["*"]],
-        NodeType.FIELD: [["*", "mappings", "*"]],
-        NodeType.ALIAS: [["*", "aliases", "*"]],
+        NodeType.INDEX: [[_INDICES, "*"]],
+        NodeType.FIELD: [[_INDICES, "*", "mappings", "*"]],
+        NodeType.ALIAS: [[_ALIASES, "*"]],
     }
+
+    # 2: aliases and indices moved under top-level groups.
+    TREE_VERSION = 2
 
     def __init__(
         self,
@@ -581,21 +591,24 @@ class ElasticsearchDriver(ElasticsearchMeta, BaseDriver):
         return flatten_docs(columns, rows, rows_total=rows_total)
 
     @contextmanager
-    def _explore_errors(self, index: str | None) -> Iterator[None]:
-        """Turn the client's errors while browsing `index` into ones the
+    def _explore_errors(self, path: list[str]) -> Iterator[None]:
+        """Turn the client's errors while browsing `path` into ones the
         dispatcher reports — uncaught, they surface as an "internal error".
 
-        A 404 on an index means it was deleted since the tree listed it (or
-        it never matched anything), so it is named as such.
+        A 404 on an index or alias means it was deleted since the tree listed
+        it (or it never matched anything), so it is named as such.
         """
         try:
             yield
         except elasticsearch.NotFoundError as exc:
-            if index is None:
-                raise DriverError(str(exc)) from exc
-            raise DriverError(
-                f"Index {index!r} no longer exists — refresh the explorer to drop it."
-            ) from exc
+            match path:
+                case [group, name, *_] if group in (_INDICES, _ALIASES):
+                    kind = "Index" if group == _INDICES else "Alias"
+                    raise DriverError(
+                        f"{kind} {name!r} no longer exists — "
+                        "refresh the explorer to drop it."
+                    ) from exc
+            raise DriverError(str(exc)) from exc
         except elasticsearch.ConnectionError as exc:
             if self._ever_connected:
                 raise ConnectionLostError(str(exc)) from exc
@@ -604,12 +617,17 @@ class ElasticsearchDriver(ElasticsearchMeta, BaseDriver):
             raise DriverError(str(exc)) from exc
 
     async def explore_list(self, path: list[str]) -> list[ExploreItem]:
-        with self._explore_errors(path[0] if path else None):
+        with self._explore_errors(path):
             return await self._explore_list(path)
 
     async def _explore_list(self, path: list[str]) -> list[ExploreItem]:
         match path:
             case []:
+                return [
+                    ExploreItem(name=_ALIASES, type="group", expandable=True),
+                    ExploreItem(name=_INDICES, type="group", expandable=True),
+                ]
+            case [group] if group == _INDICES:
                 log_query(logger, "cat.indices")
                 resp = await self._client.cat.indices(
                     format="json", h="index", s="index"
@@ -619,17 +637,33 @@ class ElasticsearchDriver(ElasticsearchMeta, BaseDriver):
                     for entry in resp
                     if not entry["index"].startswith(".")  # ty: ignore[invalid-argument-type]
                 ]
-            case [_index]:
+            case [group] if group == _ALIASES:
+                log_query(logger, "cat.aliases")
+                resp = await self._client.cat.aliases(format="json", h="alias")
+                names = {entry["alias"] for entry in resp}  # ty: ignore[invalid-argument-type]
+                return [
+                    ExploreItem(name=alias, type="alias", expandable=True)
+                    for alias in sorted(names)
+                    if not alias.startswith(".")
+                ]
+            case [group, alias] if group == _ALIASES:
+                log_query(logger, f"indices.get_alias name={alias}")
+                resp = await self._client.indices.get_alias(name=alias)
+                return [
+                    ExploreItem(name=index, type="index", expandable=False)
+                    for index in sorted(resp)
+                ]
+            case [group, _index] if group == _INDICES:
                 return [
                     ExploreItem(name="mappings", type="group", expandable=True),
                     ExploreItem(name="aliases", type="group", expandable=True),
                 ]
-            case [index, "mappings"]:
+            case [group, index, "mappings"] if group == _INDICES:
                 return [
                     ExploreItem(name=field, type=kind, expandable=False)
                     for field, kind in (await self._fields(index)).items()
                 ]
-            case [index, "aliases"]:
+            case [group, index, "aliases"] if group == _INDICES:
                 log_query(logger, f"indices.get_alias {index}")
                 resp = await self._client.indices.get_alias(index=index)
                 aliases = resp.get(index, {}).get("aliases", {})
@@ -641,18 +675,19 @@ class ElasticsearchDriver(ElasticsearchMeta, BaseDriver):
                 return []
 
     async def explore_describe(self, path: list[str]) -> EntityDescription | None:
-        with self._explore_errors(path[0] if path else None):
+        with self._explore_errors(path):
             return await self._explore_describe(path)
 
     async def _explore_describe(self, path: list[str]) -> EntityDescription | None:
         match path:
-            case [index]:
+            case [group, name] if group in (_INDICES, _ALIASES):
+                # An alias's mapping is the merged mapping of its indices.
                 return EntityDescription(
-                    name=index,
+                    name=name,
                     kind="document",
                     properties=[
                         FieldDescription(name=field, types=[kind])
-                        for field, kind in (await self._fields(index)).items()
+                        for field, kind in (await self._fields(name)).items()
                     ],
                 )
             case _:

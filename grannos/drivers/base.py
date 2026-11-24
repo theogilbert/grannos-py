@@ -305,6 +305,11 @@ class BaseDriver(DriverMeta, ABC):
     :mod:`grannos.explore_find`.
     """
 
+    TREE_VERSION: ClassVar[int] = 1
+    """Version of the shape of this driver's explore tree. Bump it when paths
+    change meaning, so explore caches persisted under the old shape are left
+    behind rather than served: it is part of the cache file's name."""
+
     DEFAULT_IDLE_TIMEOUT: ClassVar[float] = 600
     """The default idle timeout for this driver.
 

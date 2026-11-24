@@ -234,10 +234,14 @@ charted.
 
 ```
 (root)
-└── <index>
-    ├── mappings  → field name and type
-    └── aliases   → alias names
+├── aliases
+│   └── <alias>       → the indices it points to
+└── indices
+    └── <index>
+        ├── mappings  → field name and type
+        └── aliases   → alias names
 ```
 
-Describing an index returns field metadata from its mapping (name, type).
+Describing an index or an alias returns field metadata from its mapping
+(name, type) — an alias's being the merged mapping of its indices.
 """

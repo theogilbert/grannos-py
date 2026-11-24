@@ -127,7 +127,9 @@ class ConnectionStore:
         """Register a new connection with its cache and idle watchdog. Returns the connection."""
         conn_id = str(self._next_id)
         self._next_id += 1
-        cache = ConnectionCache(params, cache_file(params, self._cache_dir))
+        cache = ConnectionCache(
+            params, cache_file(params, self._cache_dir, driver.TREE_VERSION)
+        )
         effective_timeout = (
             timeout if timeout is not None else driver.DEFAULT_IDLE_TIMEOUT
         )

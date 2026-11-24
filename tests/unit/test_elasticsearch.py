@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import elasticsearch
 import pytest
 
+from grannos.explore_cache import cache_file
 from grannos.drivers.base import ConnectionLostError, DriverError, DriverSettings
 from grannos.drivers.elasticsearch.driver import (
     ElasticsearchDriver,
@@ -18,6 +19,7 @@ from grannos.drivers.elasticsearch.driver import (
     _split_commands,
 )
 from grannos.protocol import (
+    EntityDescription,
     HistogramBucket,
     HistogramResult,
     Language,
@@ -372,7 +374,7 @@ class TestMappings:
         driver = _mapping_driver(
             {"orders": {"status": {"type": "keyword"}, "total": {"type": "float"}}}
         )
-        items = await driver.explore_list(["orders", "mappings"])
+        items = await driver.explore_list(["indices", "orders", "mappings"])
         assert [(i.name, i.type) for i in items] == [
             ("status", "keyword"),
             ("total", "float"),
@@ -395,7 +397,7 @@ class TestMappings:
                 }
             }
         )
-        items = await driver.explore_list(["logs", "mappings"])
+        items = await driver.explore_list(["indices", "logs", "mappings"])
         assert [(i.name, i.type) for i in items] == [
             ("message", "text"),
             ("message.keyword", "keyword"),
@@ -412,7 +414,7 @@ class TestMappings:
                 "logs-2024.01": {"level": {"type": "text"}, "msg": {"type": "text"}},
             }
         )
-        items = await driver.explore_list(["logs-*", "mappings"])
+        items = await driver.explore_list(["indices", "logs-*", "mappings"])
         driver._client.indices.get_mapping.assert_awaited_once_with(  # ty: ignore[unresolved-attribute]
             index="logs-*"
         )
@@ -426,7 +428,7 @@ class TestMappings:
         driver = _mapping_driver(
             {"logs": {"user": {"properties": {"name": {"type": "keyword"}}}}}
         )
-        desc = await driver.explore_describe(["logs"])
+        desc = await driver.explore_describe(["indices", "logs"])
         assert desc is not None
         assert [(p.name, p.types) for p in desc.properties] == [
             ("user", ["object"]),
@@ -1040,7 +1042,9 @@ class TestExploreErrors:
         return ElasticsearchDriver({}, client, DriverSettings())
 
     @pytest.mark.parametrize(
-        "path", [["gone", "mappings"], ["gone", "aliases"]], ids=["mappings", "aliases"]
+        "path",
+        [["indices", "gone", "mappings"], ["indices", "gone", "aliases"]],
+        ids=["mappings", "aliases"],
     )
     async def test_deleted_index_is_named_when_listed(self, path: list[str]) -> None:
         missing = _api_error(elasticsearch.NotFoundError, 404)
@@ -1051,15 +1055,99 @@ class TestExploreErrors:
     async def test_deleted_index_is_named_when_described(self) -> None:
         driver = self._driver(mapping=_api_error(elasticsearch.NotFoundError, 404))
         with pytest.raises(DriverError, match="Index 'gone' no longer exists"):
-            await driver.explore_describe(["gone"])
+            await driver.explore_describe(["indices", "gone"])
 
     async def test_other_api_errors_are_reported_verbatim(self) -> None:
         driver = self._driver(cat=_api_error(elasticsearch.AuthorizationException, 403))
         with pytest.raises(DriverError, match="security_exception"):
-            await driver.explore_list([])
+            await driver.explore_list(["indices"])
 
     async def test_lost_connection_is_retried(self) -> None:
         driver = self._driver(mapping=elasticsearch.ConnectionError("refused"))
         driver._ever_connected = True
         with pytest.raises(ConnectionLostError):
-            await driver.explore_list(["orders", "mappings"])
+            await driver.explore_list(["indices", "orders", "mappings"])
+
+
+class TestExploreTree:
+    """Aliases and indices each have a top-level group."""
+
+    @staticmethod
+    def _driver() -> tuple[ElasticsearchDriver, MagicMock]:
+        client = MagicMock()
+        client.cat.indices = AsyncMock(
+            return_value=[{"index": "orders"}, {"index": ".kibana"}]
+        )
+        client.cat.aliases = AsyncMock(
+            return_value=[
+                {"alias": "sales"},
+                {"alias": "all"},
+                {"alias": "sales"},
+                {"alias": ".security"},
+            ]
+        )
+        client.indices.get_alias = AsyncMock(
+            return_value={"orders-2": {"aliases": {"sales": {}}}, "orders-1": {}}
+        )
+        return ElasticsearchDriver({}, client, DriverSettings()), client
+
+    async def test_root_lists_the_two_groups(self) -> None:
+        driver, _ = self._driver()
+        items = await driver.explore_list([])
+        assert [(i.name, i.type, i.expandable) for i in items] == [
+            ("aliases", "group", True),
+            ("indices", "group", True),
+        ]
+
+    async def test_indices_group_hides_system_indices(self) -> None:
+        driver, _ = self._driver()
+        items = await driver.explore_list(["indices"])
+        assert [(i.name, i.type) for i in items] == [("orders", "index")]
+
+    async def test_aliases_group_lists_each_alias_once(self) -> None:
+        driver, _ = self._driver()
+        items = await driver.explore_list(["aliases"])
+        assert [(i.name, i.type, i.expandable) for i in items] == [
+            ("all", "alias", True),
+            ("sales", "alias", True),
+        ]
+
+    async def test_alias_lists_its_indices(self) -> None:
+        driver, client = self._driver()
+        items = await driver.explore_list(["aliases", "sales"])
+        client.indices.get_alias.assert_awaited_once_with(name="sales")
+        assert [(i.name, i.type, i.expandable) for i in items] == [
+            ("orders-1", "index", False),
+            ("orders-2", "index", False),
+        ]
+
+    async def test_index_lists_its_groups(self) -> None:
+        driver, _ = self._driver()
+        items = await driver.explore_list(["indices", "orders"])
+        assert [i.name for i in items] == ["mappings", "aliases"]
+
+    async def test_old_index_paths_list_nothing(self) -> None:
+        driver, _ = self._driver()
+        assert await driver.explore_list(["orders"]) == []
+        assert await driver.explore_describe(["orders"]) is None
+
+    async def test_alias_is_described_by_its_merged_mapping(self) -> None:
+        driver = _mapping_driver({"orders-1": {"total": {"type": "float"}}})
+        desc = await driver.explore_describe(["aliases", "sales"])
+        assert isinstance(desc, EntityDescription)
+        assert desc.name == "sales"
+        assert [f.name for f in desc.properties] == ["total"]
+
+    async def test_deleted_alias_is_named(self) -> None:
+        driver, client = self._driver()
+        client.indices.get_alias.side_effect = _api_error(
+            elasticsearch.NotFoundError, 404
+        )
+        with pytest.raises(DriverError, match="Alias 'gone' no longer exists"):
+            await driver.explore_list(["aliases", "gone"])
+
+    def test_tree_version_moves_the_cache_file(self, tmp_path) -> None:
+        params = {"driver": "elasticsearch", "host": "h"}
+        assert ElasticsearchDriver.TREE_VERSION == 2
+        assert cache_file(params, tmp_path, 2) != cache_file(params, tmp_path)
+        assert cache_file(params, tmp_path, 1) == cache_file(params, tmp_path)

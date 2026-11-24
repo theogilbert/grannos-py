@@ -172,17 +172,23 @@ class CachingDriver(BaseDriver):
         self._cache.reset(path)
 
 
-def cache_file(params: dict[str, Any], cache_dir: pathlib.Path) -> pathlib.Path:
+def cache_file(
+    params: dict[str, Any], cache_dir: pathlib.Path, tree_version: int = 1
+) -> pathlib.Path:
     """Return the cache file path derived from the connection params.
 
     Args:
         params: Raw connection params; sensitive fields are excluded from the hash.
         cache_dir: Directory where cache files are stored.
+        tree_version: The driver's ``TREE_VERSION``. Hashed in only past 1, so
+            the caches of drivers whose tree never changed keep their names.
 
     Returns:
         Path of the form ``<cache_dir>/<driver>_<sha256[:12]>.json``.
     """
     safe = {k: v for k, v in sorted(params.items()) if k not in SENSITIVE_PARAM_KEYS}
+    if tree_version != 1:
+        safe["__tree_version"] = tree_version
     digest = hashlib.sha256(json.dumps(safe).encode()).hexdigest()[:12]
     driver = params.get("driver", "unknown")
     return cache_dir / f"{driver}_{digest}.json"

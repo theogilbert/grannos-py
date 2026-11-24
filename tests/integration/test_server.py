@@ -197,6 +197,7 @@ class TestHandle:
     ) -> None:
         mock_driver = AsyncMock()
         mock_driver.DEFAULT_IDLE_TIMEOUT = 0
+        mock_driver.TREE_VERSION = 1
         mock_driver.execute.side_effect = [
             ConnectionLostError(),
             ReadResult(columns=["n"], rows=[[1]], rows_total=1),

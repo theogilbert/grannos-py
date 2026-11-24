@@ -54,6 +54,7 @@ async def connect(dispatcher: Dispatcher, params: dict[str, Any] | None = None) 
 def _make_mock_driver() -> AsyncMock:
     d = AsyncMock()
     d.DEFAULT_IDLE_TIMEOUT = 600
+    d.TREE_VERSION = 1
     d.FIND_PATHS = {}
     d.execute.return_value = ReadResult(columns=[], rows=[], rows_total=0)
     d.explore_list.return_value = []
@@ -1143,6 +1144,7 @@ class TestIdleTimeout:
         self, dispatcher: Dispatcher, mock_driver: AsyncMock
     ) -> None:
         mock_driver.DEFAULT_IDLE_TIMEOUT = 0
+        mock_driver.TREE_VERSION = 1
         await dispatcher.dispatch(Method.CONNECT, {"driver": "mock"}, noop_progress)
         await asyncio.sleep(0.1)
         mock_driver.disconnect.assert_not_awaited()

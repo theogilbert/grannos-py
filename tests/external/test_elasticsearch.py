@@ -261,23 +261,31 @@ class TestExecuteEsql:
 
 
 class TestExploreList:
-    async def test_root_lists_indices(self, driver: ElasticsearchDriver) -> None:
+    async def test_root_lists_aliases_and_indices(
+        self, driver: ElasticsearchDriver
+    ) -> None:
         items = await driver.explore_list([])
+        assert [i.name for i in items] == ["aliases", "indices"]
+
+    async def test_indices_lists_indices(self, driver: ElasticsearchDriver) -> None:
+        items = await driver.explore_list(["indices"])
         names = [i.name for i in items]
         assert _INDEX in names
 
-    async def test_root_hides_system_indices(self, driver: ElasticsearchDriver) -> None:
-        items = await driver.explore_list([])
+    async def test_indices_hides_system_indices(
+        self, driver: ElasticsearchDriver
+    ) -> None:
+        items = await driver.explore_list(["indices"])
         assert all(not i.name.startswith(".") for i in items)
 
     async def test_index_lists_groups(self, driver: ElasticsearchDriver) -> None:
-        items = await driver.explore_list([_INDEX])
+        items = await driver.explore_list(["indices", _INDEX])
         names = [i.name for i in items]
         assert "mappings" in names
         assert "aliases" in names
 
     async def test_mappings_lists_fields(self, driver: ElasticsearchDriver) -> None:
-        items = await driver.explore_list([_INDEX, "mappings"])
+        items = await driver.explore_list(["indices", _INDEX, "mappings"])
         names = [i.name for i in items]
         assert "name" in names
         assert "status" in names
@@ -286,15 +294,30 @@ class TestExploreList:
     async def test_unknown_path_returns_empty(
         self, driver: ElasticsearchDriver
     ) -> None:
-        items = await driver.explore_list([_INDEX, "mappings", "extra"])
+        items = await driver.explore_list(["indices", _INDEX, "mappings", "extra"])
         assert items == []
+
+    async def test_aliases_group_lists_an_alias_and_its_index(
+        self, driver: ElasticsearchDriver
+    ) -> None:
+        await driver._client.indices.put_alias(index=_INDEX, name=f"{_INDEX}_alias")
+        aliases = await driver.explore_list(["aliases"])
+        assert f"{_INDEX}_alias" in [i.name for i in aliases]
+        indices = await driver.explore_list(["aliases", f"{_INDEX}_alias"])
+        assert [i.name for i in indices] == [_INDEX]
+        on_index = await driver.explore_list(["indices", _INDEX, "aliases"])
+        assert [i.name for i in on_index] == [f"{_INDEX}_alias"]
+
+    async def test_deleted_index_is_named(self, driver: ElasticsearchDriver) -> None:
+        with pytest.raises(DriverError, match="Index 'gone_index' no longer exists"):
+            await driver.explore_list(["indices", "gone_index", "mappings"])
 
 
 class TestExploreDescribe:
     async def test_returns_entity_description_for_index(
         self, driver: ElasticsearchDriver
     ) -> None:
-        result = await driver.explore_describe([_INDEX])
+        result = await driver.explore_describe(["indices", _INDEX])
         assert isinstance(result, EntityDescription)
         assert result.name == _INDEX
         assert result.kind == "document"
@@ -305,7 +328,7 @@ class TestExploreDescribe:
     async def test_returns_none_for_unknown_path(
         self, driver: ElasticsearchDriver
     ) -> None:
-        result = await driver.explore_describe([_INDEX, "mappings"])
+        result = await driver.explore_describe(["indices", _INDEX, "mappings"])
         assert result is None
 
 

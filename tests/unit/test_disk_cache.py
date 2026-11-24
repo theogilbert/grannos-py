@@ -26,6 +26,7 @@ async def noop_progress(status: str, message: str) -> None:
 def mock_driver() -> AsyncMock:
     d = AsyncMock()
     d.DEFAULT_IDLE_TIMEOUT = 0
+    d.TREE_VERSION = 1
     d.explore_list.return_value = [ExploreItem(name="t", type="table", expandable=True)]
     d.explore_describe.return_value = EntityDescription(
         name="t", kind="table", properties=[]
@@ -168,7 +169,9 @@ class TestDiskCache:
     ) -> None:
         driver_a, driver_b = AsyncMock(), AsyncMock()
         driver_a.DEFAULT_IDLE_TIMEOUT = 0
+        driver_a.TREE_VERSION = 1
         driver_b.DEFAULT_IDLE_TIMEOUT = 0
+        driver_b.TREE_VERSION = 1
         driver_a.explore_list.return_value = [
             ExploreItem(name="a", type="table", expandable=True)
         ]
