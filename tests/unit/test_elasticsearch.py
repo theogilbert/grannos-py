@@ -8,6 +8,7 @@ import elasticsearch
 import pytest
 
 from grannos.explore_cache import cache_file
+from grannos.explore_find import walk_find
 from grannos.drivers.base import ConnectionLostError, DriverError, DriverSettings
 from grannos.drivers.elasticsearch.driver import (
     ElasticsearchDriver,
@@ -19,6 +20,8 @@ from grannos.drivers.elasticsearch.driver import (
     _split_commands,
 )
 from grannos.protocol import (
+    FieldDescription,
+    SearchScope,
     EntityDescription,
     HistogramBucket,
     HistogramResult,
@@ -429,7 +432,7 @@ class TestMappings:
             {"logs": {"user": {"properties": {"name": {"type": "keyword"}}}}}
         )
         desc = await driver.explore_describe(["indices", "logs"])
-        assert desc is not None
+        assert isinstance(desc, EntityDescription)
         assert [(p.name, p.types) for p in desc.properties] == [
             ("user", ["object"]),
             ("user.name", ["keyword"]),
@@ -1151,3 +1154,51 @@ class TestExploreTree:
         assert ElasticsearchDriver.TREE_VERSION == 2
         assert cache_file(params, tmp_path, 2) != cache_file(params, tmp_path)
         assert cache_file(params, tmp_path, 1) == cache_file(params, tmp_path)
+
+
+class TestExploreFind:
+    """A query's target resolves under either group; fields under indices."""
+
+    @staticmethod
+    def _driver() -> ElasticsearchDriver:
+        client = MagicMock()
+        client.cat.indices = AsyncMock(return_value=[{"index": "orders"}])
+        client.cat.aliases = AsyncMock(return_value=[{"alias": "sales"}])
+        client.indices.get_mapping = AsyncMock(
+            return_value={
+                "orders": {"mappings": {"properties": {"status": {"type": "keyword"}}}}
+            }
+        )
+        return ElasticsearchDriver({}, client, DriverSettings())
+
+    async def _find(self, kind: str, name: str, scope: list[SearchScope]):
+        driver = self._driver()
+        return await walk_find(
+            driver.explore_list, driver.FIND_PATHS, kind, name, scope
+        )
+
+    async def test_index_target_resolves_to_an_index(self) -> None:
+        assert await self._find("index", "orders", []) == [["indices", "orders"]]
+
+    async def test_index_target_resolves_to_an_alias(self) -> None:
+        assert await self._find("index", "sales", []) == [["aliases", "sales"]]
+
+    async def test_field_resolves_within_its_index(self) -> None:
+        scope = [SearchScope(name="orders", type="index")]
+        assert await self._find("field", "status", scope) == [
+            ["indices", "orders", "mappings", "status"]
+        ]
+
+
+class TestDescribeField:
+    async def test_field_is_described_by_its_mapped_type(self) -> None:
+        driver = _mapping_driver({"orders": {"status": {"type": "keyword"}}})
+        desc = await driver.explore_describe(
+            ["indices", "orders", "mappings", "status"]
+        )
+        assert desc == FieldDescription(name="status", types=["keyword"])
+
+    async def test_missing_field_is_named(self) -> None:
+        driver = _mapping_driver({"orders": {"status": {"type": "keyword"}}})
+        with pytest.raises(DriverError, match="'nope' is not in the mapping"):
+            await driver.explore_describe(["indices", "orders", "mappings", "nope"])

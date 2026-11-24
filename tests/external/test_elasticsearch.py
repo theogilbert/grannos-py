@@ -14,9 +14,17 @@ from collections.abc import AsyncGenerator
 
 import pytest
 
+from functools import partial
+
+from grannos.explore_find import walk_find
 from grannos.drivers.base import DriverError, DriverSettings
 from grannos.drivers.elasticsearch.driver import ElasticsearchDriver
-from grannos.protocol import EntityDescription, ReadResult
+from grannos.protocol import (
+    EntityDescription,
+    FieldDescription,
+    ReadResult,
+    SearchScope,
+)
 
 pytestmark = pytest.mark.external
 
@@ -324,6 +332,30 @@ class TestExploreDescribe:
         field_names = [f.name for f in result.properties]
         assert "name" in field_names
         assert "status" in field_names
+
+    async def test_describes_a_field_by_its_mapped_type(
+        self, driver: ElasticsearchDriver
+    ) -> None:
+        result = await driver.explore_describe(
+            ["indices", _INDEX, "mappings", "status"]
+        )
+        assert isinstance(result, FieldDescription)
+        assert result.name == "status"
+        assert len(result.types) == 1
+
+    async def test_finds_a_target_and_a_field(
+        self, driver: ElasticsearchDriver
+    ) -> None:
+        await driver._client.indices.put_alias(index=_INDEX, name=f"{_INDEX}_alias")
+        find = partial(walk_find, driver.explore_list, driver.FIND_PATHS)
+        assert await find("index", _INDEX, []) == [["indices", _INDEX]]
+        assert await find("index", f"{_INDEX}_alias", []) == [
+            ["aliases", f"{_INDEX}_alias"]
+        ]
+        scope = [SearchScope(name=_INDEX, type="index")]
+        assert await find("field", "status", scope) == [
+            ["indices", _INDEX, "mappings", "status"]
+        ]
 
     async def test_returns_none_for_unknown_path(
         self, driver: ElasticsearchDriver

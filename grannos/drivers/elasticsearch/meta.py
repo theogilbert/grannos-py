@@ -243,5 +243,7 @@ charted.
 ```
 
 Describing an index or an alias returns field metadata from its mapping
-(name, type) — an alias's being the merged mapping of its indices.
+(name, type) — an alias's being the merged mapping of its indices — and
+describing a field returns its mapped type. A query's index name is found
+under either group (Elasticsearch forbids one name for both).
 """

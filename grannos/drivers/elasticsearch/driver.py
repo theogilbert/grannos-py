@@ -73,8 +73,11 @@ class ElasticsearchDriver(ElasticsearchMeta, BaseDriver):
         client: Open Elasticsearch client. Use :meth:`create` instead of constructing directly.
     """
 
+    # A query names its target without saying whether it is an index or an
+    # alias — Elasticsearch forbids one name for both — so a search for an
+    # index finds an alias too.
     FIND_PATHS = {
-        NodeType.INDEX: [[_INDICES, "*"]],
+        NodeType.INDEX: [[_INDICES, "*"], [_ALIASES, "*"]],
         NodeType.FIELD: [[_INDICES, "*", "mappings", "*"]],
         NodeType.ALIAS: [[_ALIASES, "*"]],
     }
@@ -674,11 +677,15 @@ class ElasticsearchDriver(ElasticsearchMeta, BaseDriver):
             case _:
                 return []
 
-    async def explore_describe(self, path: list[str]) -> EntityDescription | None:
+    async def explore_describe(
+        self, path: list[str]
+    ) -> EntityDescription | FieldDescription | None:
         with self._explore_errors(path):
             return await self._explore_describe(path)
 
-    async def _explore_describe(self, path: list[str]) -> EntityDescription | None:
+    async def _explore_describe(
+        self, path: list[str]
+    ) -> EntityDescription | FieldDescription | None:
         match path:
             case [group, name] if group in (_INDICES, _ALIASES):
                 # An alias's mapping is the merged mapping of its indices.
@@ -690,6 +697,14 @@ class ElasticsearchDriver(ElasticsearchMeta, BaseDriver):
                         for field, kind in (await self._fields(name)).items()
                     ],
                 )
+            case [group, index, "mappings", field] if group == _INDICES:
+                # The mapped type alone: sampling values would read user data.
+                kind = (await self._fields(index)).get(field)
+                if kind is None:
+                    raise DriverError(
+                        f"Field {field!r} is not in the mapping of {index!r}."
+                    )
+                return FieldDescription(name=field, types=[kind])
             case _:
                 return None
 
