@@ -15,9 +15,9 @@ class ElasticsearchMeta(DriverMeta):
 
     SUPPORTS_HISTOGRAM = True
 
-    # The default query mode; Dev Tools and ES|QL buffers have no language
-    # of their own here.
-    LANGUAGES = [Language.LUCENE]
+    # Lucene first: it is the default query mode. Each query_mode choice
+    # names the language it switches to; ES|QL has none of its own yet.
+    LANGUAGES = [Language.LUCENE, Language.ES_CONSOLE]
 
     PARAMS: list[DriverParam] = [
         DriverParam(key="host", type=ParamType.STRING, label="Host"),
@@ -47,8 +47,14 @@ class ElasticsearchMeta(DriverMeta):
             type=ParamType.ENUM,
             label="Query Mode",
             choices=[
-                DriverParamChoice(value="lucene", label="Lucene"),
-                DriverParamChoice(value="dev_tools", label="Dev Tools"),
+                DriverParamChoice(
+                    value="lucene", label="Lucene", language=Language.LUCENE
+                ),
+                DriverParamChoice(
+                    value="dev_tools",
+                    label="Dev Tools",
+                    language=Language.ES_CONSOLE,
+                ),
                 DriverParamChoice(value="esql", label="ES|QL"),
             ],
             default="lucene",

@@ -20,7 +20,7 @@ from uuid import UUID
 logger = logging.getLogger(__name__)
 
 
-PROTOCOL_VERSION = "1.2"
+PROTOCOL_VERSION = "1.3"
 """Wire-protocol version this server implements, as ``"<major>.<minor>"``.
 
 Bump ``major`` for changes that break existing clients (removed/renamed
@@ -610,16 +610,6 @@ class HistogramResult:
     """Buckets in ascending time order. Empty when the query matched nothing."""
 
 
-@dataclass
-class DriverParamChoice:
-    """A single option within an ``"enum"`` driver parameter."""
-
-    value: str
-    """Machine-readable value sent in ``connect.params``."""
-    label: str
-    """Human-readable display name shown in the UI."""
-
-
 class Language(StrEnum):
     """Standard query-language identifiers reported by drivers in ``capabilities``.
 
@@ -634,6 +624,25 @@ class Language(StrEnum):
     """Grannos' Elasticsearch Lucene mode: ``<index> | <query_string>``."""
     MONGO = "mongo"
     """MongoDB Extended JSON command objects, one per statement."""
+    ES_CONSOLE = "es_console"
+    """Grannos' Elasticsearch Dev Tools mode: Kibana Console requests,
+    ``METHOD /path`` then an optional JSON (or NDJSON) body."""
+
+
+@dataclass
+class DriverParamChoice:
+    """A single option within an ``"enum"`` driver parameter."""
+
+    value: str
+    """Machine-readable value sent in ``connect.params``."""
+    label: str
+    """Human-readable display name shown in the UI."""
+    language: Language | None = None
+    """The query language a connection speaks when this option is chosen —
+    set on the choices of a parameter that switches a driver's syntax
+    (Elasticsearch's ``query_mode``), so a client can tell a saved
+    connection's language without connecting. ``None`` leaves it to the
+    driver's ``languages``. Added in protocol ``1.3``."""
 
 
 class ParamType(StrEnum):

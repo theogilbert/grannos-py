@@ -356,8 +356,17 @@ def _mapping_driver(mappings: dict[str, dict]) -> ElasticsearchDriver:
 
 
 class TestMappings:
-    def test_declares_lucene(self) -> None:
-        assert ElasticsearchDriver.LANGUAGES == [Language.LUCENE]
+    def test_declares_lucene_and_console(self) -> None:
+        assert ElasticsearchDriver.LANGUAGES == [Language.LUCENE, Language.ES_CONSOLE]
+
+    def test_query_modes_name_their_language(self) -> None:
+        mode = next(p for p in ElasticsearchDriver.PARAMS if p.key == "query_mode")
+        languages = {c.value: c.language for c in mode.choices or []}
+        assert languages == {
+            "lucene": Language.LUCENE,
+            "dev_tools": Language.ES_CONSOLE,
+            "esql": None,
+        }
 
     async def test_lists_top_level_fields_with_types(self) -> None:
         driver = _mapping_driver(
