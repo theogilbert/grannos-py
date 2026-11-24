@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import elasticsearch
 import pytest
 
-from grannos.drivers.base import DriverError, DriverSettings
+from grannos.drivers.base import ConnectionLostError, DriverError, DriverSettings
 from grannos.drivers.elasticsearch.driver import (
     ElasticsearchDriver,
     _bucket_step,
@@ -1026,3 +1026,40 @@ class TestFillSpan:
         assert _duration(1_200_001) == "20m"
         assert _duration(3_600_000) == "1h"
         assert _duration(172_800_000) == "2d"
+
+
+class TestExploreErrors:
+    """Errors while browsing reach the client as DriverErrors, not internal errors."""
+
+    @staticmethod
+    def _driver(**calls: BaseException) -> ElasticsearchDriver:
+        client = MagicMock()
+        client.indices.get_mapping = AsyncMock(side_effect=calls.get("mapping"))
+        client.indices.get_alias = AsyncMock(side_effect=calls.get("alias"))
+        client.cat.indices = AsyncMock(side_effect=calls.get("cat"))
+        return ElasticsearchDriver({}, client, DriverSettings())
+
+    @pytest.mark.parametrize(
+        "path", [["gone", "mappings"], ["gone", "aliases"]], ids=["mappings", "aliases"]
+    )
+    async def test_deleted_index_is_named_when_listed(self, path: list[str]) -> None:
+        missing = _api_error(elasticsearch.NotFoundError, 404)
+        driver = self._driver(mapping=missing, alias=missing)
+        with pytest.raises(DriverError, match="Index 'gone' no longer exists"):
+            await driver.explore_list(path)
+
+    async def test_deleted_index_is_named_when_described(self) -> None:
+        driver = self._driver(mapping=_api_error(elasticsearch.NotFoundError, 404))
+        with pytest.raises(DriverError, match="Index 'gone' no longer exists"):
+            await driver.explore_describe(["gone"])
+
+    async def test_other_api_errors_are_reported_verbatim(self) -> None:
+        driver = self._driver(cat=_api_error(elasticsearch.AuthorizationException, 403))
+        with pytest.raises(DriverError, match="security_exception"):
+            await driver.explore_list([])
+
+    async def test_lost_connection_is_retried(self) -> None:
+        driver = self._driver(mapping=elasticsearch.ConnectionError("refused"))
+        driver._ever_connected = True
+        with pytest.raises(ConnectionLostError):
+            await driver.explore_list(["orders", "mappings"])

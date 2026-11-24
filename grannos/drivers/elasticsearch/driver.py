@@ -3,6 +3,8 @@
 import json
 import logging
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -578,7 +580,34 @@ class ElasticsearchDriver(ElasticsearchMeta, BaseDriver):
         rows = [[doc.get(col) for col in columns] for doc in docs]
         return flatten_docs(columns, rows, rows_total=rows_total)
 
+    @contextmanager
+    def _explore_errors(self, index: str | None) -> Iterator[None]:
+        """Turn the client's errors while browsing `index` into ones the
+        dispatcher reports — uncaught, they surface as an "internal error".
+
+        A 404 on an index means it was deleted since the tree listed it (or
+        it never matched anything), so it is named as such.
+        """
+        try:
+            yield
+        except elasticsearch.NotFoundError as exc:
+            if index is None:
+                raise DriverError(str(exc)) from exc
+            raise DriverError(
+                f"Index {index!r} no longer exists — refresh the explorer to drop it."
+            ) from exc
+        except elasticsearch.ConnectionError as exc:
+            if self._ever_connected:
+                raise ConnectionLostError(str(exc)) from exc
+            raise DriverError(str(exc)) from exc
+        except elasticsearch.ApiError as exc:
+            raise DriverError(str(exc)) from exc
+
     async def explore_list(self, path: list[str]) -> list[ExploreItem]:
+        with self._explore_errors(path[0] if path else None):
+            return await self._explore_list(path)
+
+    async def _explore_list(self, path: list[str]) -> list[ExploreItem]:
         match path:
             case []:
                 log_query(logger, "cat.indices")
@@ -612,6 +641,10 @@ class ElasticsearchDriver(ElasticsearchMeta, BaseDriver):
                 return []
 
     async def explore_describe(self, path: list[str]) -> EntityDescription | None:
+        with self._explore_errors(path[0] if path else None):
+            return await self._explore_describe(path)
+
+    async def _explore_describe(self, path: list[str]) -> EntityDescription | None:
         match path:
             case [index]:
                 return EntityDescription(
