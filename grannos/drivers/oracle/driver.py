@@ -202,6 +202,7 @@ class OracleDriver(OracleMeta, BaseDriver):
 
         binds = binds or []
         _reject_sqlplus_terminator(code)
+        query = _strip_sql_terminator(query, code)
 
         try:
             cur = self._conn.cursor()
@@ -942,6 +943,34 @@ def _reject_sqlplus_terminator(query: str) -> None:
             f"line {len(lines)}: '/' is a SQL*Plus terminator, not part of the "
             "statement — remove it (the statement is sent to Oracle as-is)"
         )
+
+
+_PLSQL_RE = re.compile(
+    r"""(?isx)
+    ^\s*(?:
+        BEGIN\b | DECLARE\b | <<
+        | CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?
+          (?:PACKAGE|PROCEDURE|FUNCTION|TRIGGER|TYPE|LIBRARY)\b
+    )
+    """
+)
+
+
+def _strip_sql_terminator(query: str, code: str) -> str:
+    """Return *query* without the ``;`` ending a SQL statement.
+
+    ``;`` is the SQL*Plus terminator, which Oracle rejects at the end of a SQL
+    statement (``ORA-00933``/``ORA-03405``) but requires at the end of PL/SQL,
+    so a block or a CREATE of a PL/SQL unit is left untouched. *code* is
+    *query* with its comments blanked, so a ``;`` followed by a comment still
+    counts as trailing and one inside a comment does not. Only that character
+    is removed, so every offset into the rest of the query is unchanged.
+    """
+    body = code.rstrip()
+    if not body.endswith(";") or _PLSQL_RE.match(code):
+        return query
+    end = len(body) - 1
+    return query[:end] + query[end + 1 :]
 
 
 _ALTER_SESSION_RE = re.compile(

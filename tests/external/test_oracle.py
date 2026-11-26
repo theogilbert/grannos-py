@@ -233,6 +233,19 @@ class TestCancel:
         assert result.rows == [[1]]
 
 
+class TestTrailingSemicolon:
+    async def test_select_with_trailing_semicolon_runs(
+        self, driver: OracleDriver
+    ) -> None:
+        result = await driver.execute("SELECT 1 AS n FROM dual; -- done", [])
+        assert isinstance(result, ReadResult)
+        assert result.rows == [[1]]
+
+    async def test_plsql_block_keeps_its_semicolon(self, driver: OracleDriver) -> None:
+        result = await driver.execute("BEGIN NULL; END;", [])
+        assert isinstance(result, WriteResult)
+
+
 class TestUndecodableBytes:
     """Bytes that aren't valid in the database character set — a Latin-1 string
     loaded into an AL32UTF8 database, say — reach the client as U+FFFD instead

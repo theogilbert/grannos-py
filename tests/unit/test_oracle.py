@@ -15,6 +15,7 @@ from grannos.drivers.base import (
 from grannos.drivers.oracle.driver import (
     OracleDriver,
     _alter_session_property,
+    _blank_comments,
     _created_object,
     _format_db_error,
     _format_type,
@@ -23,6 +24,7 @@ from grannos.drivers.oracle.driver import (
     _reject_sqlplus_terminator,
     _replace_undecodable_text,
     _statement_start_line,
+    _strip_sql_terminator,
 )
 from grannos.drivers.oracle.load import (
     LoadCommand,
@@ -568,6 +570,65 @@ class TestRejectSqlplusTerminator:
 
     def test_slash_inside_expression_is_accepted(self) -> None:
         _reject_sqlplus_terminator("SELECT a / b FROM t")
+
+
+def _strip(query: str) -> str:
+    return _strip_sql_terminator(query, _blank_comments(query))
+
+
+class TestStripSqlTerminator:
+    def test_trailing_semicolon_is_stripped(self) -> None:
+        assert _strip("SELECT 1 FROM DUAL;") == "SELECT 1 FROM DUAL"
+
+    def test_whitespace_after_semicolon_is_kept(self) -> None:
+        assert _strip("SELECT 1 FROM DUAL;  \n") == "SELECT 1 FROM DUAL  \n"
+
+    def test_semicolon_before_trailing_comment_is_stripped(self) -> None:
+        assert _strip("SELECT 1 FROM DUAL; -- done") == "SELECT 1 FROM DUAL -- done"
+
+    def test_semicolon_inside_trailing_comment_is_kept(self) -> None:
+        assert _strip("SELECT 1 FROM DUAL -- done;") == "SELECT 1 FROM DUAL -- done;"
+
+    def test_semicolon_inside_literal_is_kept(self) -> None:
+        assert _strip("SELECT ';' FROM DUAL") == "SELECT ';' FROM DUAL"
+
+    def test_query_without_semicolon_is_unchanged(self) -> None:
+        assert _strip("SELECT 1 FROM DUAL") == "SELECT 1 FROM DUAL"
+
+    def test_create_view_semicolon_is_stripped(self) -> None:
+        assert _strip("CREATE VIEW v AS SELECT 1 x FROM DUAL;") == (
+            "CREATE VIEW v AS SELECT 1 x FROM DUAL"
+        )
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            _PLSQL_BLOCK,
+            "declare x number; begin null; end;",
+            "-- comment\nBEGIN NULL; END;",
+            "<<blk>> BEGIN NULL; END;",
+            "CREATE OR REPLACE PROCEDURE p AS BEGIN NULL; END;",
+            "CREATE EDITIONABLE PACKAGE BODY pkg AS END;",
+            "CREATE TRIGGER t BEFORE INSERT ON x BEGIN NULL; END;",
+            "CREATE TYPE t AS OBJECT (a NUMBER);",
+        ],
+    )
+    def test_plsql_semicolon_is_kept(self, query: str) -> None:
+        assert _strip(query) == query
+
+    def test_execute_sends_statement_without_semicolon(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cur = MagicMock()
+        cur.execute = AsyncMock()
+        cur.description = None
+        cur.rowcount = 1
+        conn = MagicMock(spec=oracledb.AsyncConnection)
+        conn.cursor.return_value = cur
+        driver = OracleDriver({}, conn, True, DriverSettings())
+        monkeypatch.setattr(driver, "_collect_messages", AsyncMock(return_value=[]))
+        asyncio.run(driver.execute("DELETE FROM t;", []))
+        assert cur.execute.call_args_list[0][0][0] == "DELETE FROM t"
 
 
 class TestExplainPlanExecute:
