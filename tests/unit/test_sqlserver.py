@@ -84,6 +84,27 @@ class TestConnectionLostTranslation:
         with pytest.raises(ConnectionLostError):
             asyncio.run(driver.execute("SELECT 1", []))
 
+    @pytest.mark.parametrize("sqlstate", ["IMC06", "08S02"])
+    def test_unmapped_link_failure_raises_connection_lost(self, sqlstate: str) -> None:
+        conn = MagicMock()
+        conn.execute.side_effect = mssql_python.DatabaseError(
+            driver_error=f"An error occurred with SQLSTATE code: {sqlstate}",
+            ddbc_error="The connection is marked by the client driver as unrecoverable",
+        )
+        driver = SQLServerDriver({}, conn, DriverSettings())
+        with pytest.raises(ConnectionLostError):
+            asyncio.run(driver.execute("SELECT 1", []))
+
+    def test_other_unmapped_sqlstate_is_driver_error(self) -> None:
+        conn = MagicMock()
+        conn.execute.side_effect = mssql_python.DatabaseError(
+            driver_error="An error occurred with SQLSTATE code: 42000",
+            ddbc_error="Syntax error",
+        )
+        driver = SQLServerDriver({}, conn, DriverSettings())
+        with pytest.raises(DriverError, match="Syntax error"):
+            asyncio.run(driver.execute("SELECT 1", []))
+
     def test_database_access_denied_is_driver_error(self) -> None:
         # Error 916 arrives as SQLSTATE 08004 on a live connection: a
         # reconnect cannot fix it, so it must not be treated as a lost link.

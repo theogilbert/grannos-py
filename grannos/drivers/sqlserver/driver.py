@@ -912,10 +912,24 @@ _LINK_FAILURES = frozenset(
 )
 
 
+# SQLSTATEs mssql-python has no mapping for, which it raises as a bare
+# DatabaseError naming the code. IMC06: the ODBC driver's own connection
+# recovery could not restore a broken link (e.g. a transaction was open) and
+# marked the connection unrecoverable. 08S02: the physical connection is not
+# usable.
+_UNMAPPED_LINK_FAILURES = frozenset(
+    f"An error occurred with SQLSTATE code: {code}" for code in ("IMC06", "08S02")
+)
+
+
 def _is_link_failure(exc: Exception) -> bool:
-    return isinstance(exc, mssql_python.InterfaceError) or (
-        isinstance(exc, mssql_python.OperationalError)
-        and exc.driver_error in _LINK_FAILURES
+    if isinstance(exc, mssql_python.InterfaceError):
+        return True
+    if isinstance(exc, mssql_python.OperationalError):
+        return exc.driver_error in _LINK_FAILURES
+    return (
+        isinstance(exc, mssql_python.DatabaseError)
+        and exc.driver_error in _UNMAPPED_LINK_FAILURES
     )
 
 
