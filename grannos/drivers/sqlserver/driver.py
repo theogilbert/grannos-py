@@ -13,6 +13,7 @@ from typing import Any, TypeVar
 import mssql_python
 
 from ...log import log_query
+from ...explore_find import lowered_in, prefer_exact, scope_names
 from ...protocol import (
     DescribeResult,
     EntityDescription,
@@ -23,22 +24,24 @@ from ...protocol import (
     LobPlaceholder,
     NodeType,
     ReadResult,
+    SearchScope,
     TableReference,
     WriteResult,
 )
 from ..base import (
-    SAMPLE_SCAN_ROWS,
     BaseDriver,
+    build_column_samples,
+    check_cancelled,
     ConnectionLostError,
     DriverError,
     DriverSettings,
-    build_column_samples,
-    check_cancelled,
     find_reference,
+    FindNotSupported,
     group_references_by_column,
     group_references_by_ref_column,
     open_blocking,
     run_blocking,
+    SAMPLE_SCAN_ROWS,
 )
 from .meta import SQLServerMeta
 
@@ -213,10 +216,7 @@ class SQLServerDriver(SQLServerMeta, BaseDriver):
                 _exec(
                     cur,
                     "SELECT name FROM sys.schemas"
-                    " WHERE name NOT IN ('sys','INFORMATION_SCHEMA','guest','db_owner',"
-                    "'db_accessadmin','db_securityadmin','db_ddladmin','db_backupoperator',"
-                    "'db_datareader','db_datawriter','db_denydatareader','db_denydatawriter')"
-                    " ORDER BY name",
+                    f" WHERE name NOT IN ({_SYSTEM_SCHEMAS}) ORDER BY name",
                 )
                 return [
                     ExploreItem(name=r[0], type="schema", expandable=True)
@@ -272,6 +272,40 @@ class SQLServerDriver(SQLServerMeta, BaseDriver):
 
             case _:
                 return []
+
+    async def explore_find(
+        self, node_type: str, name: str, scopes: list[SearchScope]
+    ) -> list[list[str]]:
+        """Find a column with one catalog query instead of the generic walk,
+        which lists every table's columns one table at a time — an unscoped
+        search over a database of a few hundred tables would exceed the
+        walker's cap. Other node types are left to the walker.
+        """
+        if node_type != NodeType.COLUMN:
+            raise FindNotSupported
+        try:
+            return await self._run(self._find_columns_sync, name, scopes)
+        except Exception as exc:
+            _maybe_raise_connection_lost(exc)
+            raise DriverError(str(exc)) from exc
+
+    def _find_columns_sync(self, name: str, scopes: list[SearchScope]) -> list[list[str]]:
+        schemas = scope_names(scopes, NodeType.SCHEMA)
+        tables = scope_names(scopes, NodeType.TABLE, NodeType.VIEW)
+        cur = self._conn.cursor()
+        _exec(
+            cur,
+            "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME"
+            " FROM INFORMATION_SCHEMA.COLUMNS"
+            f" WHERE TABLE_SCHEMA NOT IN ({_SYSTEM_SCHEMAS})"
+            " AND LOWER(COLUMN_NAME) = LOWER(?)"
+            f"{lowered_in('TABLE_SCHEMA', schemas, '?')}"
+            f"{lowered_in('TABLE_NAME', tables, '?')}"
+            " ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION",
+            [name, *schemas, *tables],
+        )
+        rows = cur.fetchall()  # ty: ignore[missing-argument]
+        return prefer_exact([[sc, t, "columns", c] for sc, t, c in rows], name)
 
     async def explore_preview(self, path: list[str]) -> ReadResult | None:
         match path:
@@ -813,6 +847,15 @@ class SQLServerDriver(SQLServerMeta, BaseDriver):
         """
         if self._link is not None:
             self._link.sever()
+
+
+_SYSTEM_SCHEMAS = (
+    "'sys','INFORMATION_SCHEMA','guest','db_owner','db_accessadmin',"
+    "'db_securityadmin','db_ddladmin','db_backupoperator','db_datareader',"
+    "'db_datawriter','db_denydatareader','db_denydatawriter'"
+)
+"""Schemas the explorer hides, as a SQL list: the root listing and a column
+find leave out the same ones."""
 
 
 _open_lock = threading.Lock()

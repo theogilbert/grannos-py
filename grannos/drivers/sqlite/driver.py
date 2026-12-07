@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from typing import Any, ClassVar, TypeVar
 
 from ...log import log_query
+from ...explore_find import lowered_in, prefer_exact, scope_names
 from ...protocol import (
     DescribeResult,
     EntityDescription,
@@ -16,15 +17,17 @@ from ...protocol import (
     LobPlaceholder,
     NodeType,
     ReadResult,
+    SearchScope,
     TableReference,
     WriteResult,
 )
 from ..base import (
     BaseDriver,
+    check_cancelled,
     DriverError,
     DriverSettings,
-    check_cancelled,
     find_reference,
+    FindNotSupported,
     group_references_by_column,
     group_references_by_ref_column,
     open_blocking,
@@ -185,6 +188,30 @@ class SQLiteDriver(SQLiteMeta, BaseDriver):
 
             case _:
                 return []
+
+    async def explore_find(
+        self, node_type: str, name: str, scopes: list[SearchScope]
+    ) -> list[list[str]]:
+        """Find a column with one catalog query instead of the generic walk,
+        which lists every table's columns one table at a time — an unscoped
+        search over a database of a few hundred tables would exceed the
+        walker's cap. Other node types are left to the walker.
+        """
+        if node_type != NodeType.COLUMN:
+            raise FindNotSupported
+        return await self._run(self._find_columns_sync, name, scopes)
+
+    def _find_columns_sync(self, name: str, scopes: list[SearchScope]) -> list[list[str]]:
+        tables = scope_names(scopes, NodeType.TABLE, NodeType.VIEW)
+        rows = self._sql(
+            "SELECT m.name, p.name FROM sqlite_master m"
+            " JOIN pragma_table_info(m.name) p"
+            " WHERE m.type IN ('table','view') AND LOWER(p.name) = LOWER(?)"
+            f"{lowered_in('m.name', tables, '?')}"
+            " ORDER BY m.name, p.cid",
+            [name, *tables],
+        ).fetchall()
+        return prefer_exact([[t, "columns", c] for t, c in rows], name)
 
     async def explore_preview(self, path: list[str]) -> ReadResult | None:
         match path:

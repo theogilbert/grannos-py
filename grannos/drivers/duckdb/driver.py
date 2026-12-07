@@ -8,6 +8,7 @@ from typing import Any, ClassVar, TypeVar
 import duckdb
 
 from ...log import log_query
+from ...explore_find import lowered_in, prefer_exact, scope_names
 from ...protocol import (
     DescribeResult,
     EntityDescription,
@@ -18,15 +19,17 @@ from ...protocol import (
     LobPlaceholder,
     NodeType,
     ReadResult,
+    SearchScope,
     TableReference,
     WriteResult,
 )
 from ..base import (
     BaseDriver,
+    check_cancelled,
     DriverError,
     DriverSettings,
-    check_cancelled,
     find_reference,
+    FindNotSupported,
     group_references_by_column,
     group_references_by_ref_column,
     open_blocking,
@@ -215,6 +218,35 @@ class DuckDBDriver(DuckDBMeta, BaseDriver):
 
             case _:
                 return []
+
+    async def explore_find(
+        self, node_type: str, name: str, scopes: list[SearchScope]
+    ) -> list[list[str]]:
+        """Find a column with one catalog query instead of the generic walk,
+        which lists every table's columns one table at a time — an unscoped
+        search over a database of a few hundred tables would exceed the
+        walker's cap. Other node types are left to the walker.
+        """
+        if node_type != NodeType.COLUMN:
+            raise FindNotSupported
+        return await self._run(self._find_columns_sync, name, scopes)
+
+    def _find_columns_sync(self, name: str, scopes: list[SearchScope]) -> list[list[str]]:
+        schemas = scope_names(scopes, NodeType.SCHEMA)
+        tables = scope_names(scopes, NodeType.TABLE, NodeType.VIEW)
+        # The same schemas the root listing shows, in the current catalog.
+        rows = self._sql(
+            "SELECT table_schema, table_name, column_name"
+            " FROM information_schema.columns"
+            " WHERE table_catalog = current_catalog()"
+            " AND table_schema NOT IN ('information_schema', 'pg_catalog')"
+            " AND LOWER(column_name) = LOWER(?)"
+            f"{lowered_in('table_schema', schemas, '?')}"
+            f"{lowered_in('table_name', tables, '?')}"
+            " ORDER BY table_schema, table_name, ordinal_position",
+            [name, *schemas, *tables],
+        ).fetchall()
+        return prefer_exact([[sc, t, "columns", c] for sc, t, c in rows], name)
 
     async def explore_preview(self, path: list[str]) -> ReadResult | None:
         match path:
