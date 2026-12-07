@@ -1,5 +1,7 @@
 from grannos.protocol import LobPlaceholder, ReadResult, SpecialFloat
-from grannos.tabular import flatten_docs
+from unittest.mock import AsyncMock
+
+from grannos.tabular import DocColumns, DocRowSource, flatten_docs
 
 
 def test_empty_rows_preserves_columns() -> None:
@@ -134,3 +136,25 @@ def test_multiple_rows_multiple_columns() -> None:
     result = flatten_docs(["id", "loc"], rows)
     assert result.columns == ["id", "loc.city", "loc.country"]
     assert result.rows == [["1", "Paris", "FR"], ["2", "Berlin", "DE"]]
+
+
+def test_doc_columns_only_ever_append_columns() -> None:
+    flattener = DocColumns()
+    assert flattener.rows([{"a": 1}]) == [["1"]]
+    assert flattener.rows([{"b": {"c": 2}}, {"a": 3}]) == [[None, "2"], ["3", None]]
+    assert flattener.columns == ["a", "b.c"]
+
+
+async def test_doc_row_source_pads_earlier_pages_to_later_columns() -> None:
+    pull = AsyncMock(side_effect=[[{"a": 1}], [{"a": 2, "b": 3}], []])
+    source = DocRowSource(pull)
+    # The lookahead row already brought column b, so the first page has it too.
+    assert await source.fetch(1) == ([["1", None]], True)
+    assert source.columns == ["a", "b"]
+    assert await source.fetch(1) == ([["2", "3"]], False)
+
+
+async def test_doc_row_source_reports_given_columns_when_empty() -> None:
+    source = DocRowSource(AsyncMock(return_value=[]), empty_columns=["n"])
+    assert await source.fetch(5) == ([], False)
+    assert source.columns == ["n"]
