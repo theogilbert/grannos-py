@@ -166,6 +166,42 @@ async def fetch_tables_and_views(
     ]
 
 
+_USER_SCHEMA = (
+    " table_schema NOT IN ('pg_catalog', 'information_schema')"
+    " AND table_schema NOT LIKE 'pg\\_%'"
+)
+"""The schemas :func:`fetch_schemas` lists, as a filter on ``table_schema``."""
+
+
+async def fetch_all_tables_and_views(
+    conn: AsyncConnection,
+) -> list[tuple[str, str, bool]]:
+    """Return (schema, name, is_view) for every table and view in the schemas
+    :func:`fetch_schemas` lists, for the symbol index. Uncached: the index is
+    cached whole by the caller."""
+    cur = conn.cursor()
+    await _exec(
+        cur,
+        "SELECT table_schema, table_name, table_type FROM information_schema.tables"
+        f" WHERE{_USER_SCHEMA} ORDER BY table_schema, table_name",
+    )
+    return [(r[0], r[1], r[2] == "VIEW") for r in await cur.fetchall()]
+
+
+async def fetch_all_column_names(
+    conn: AsyncConnection,
+) -> list[tuple[str, str, str]]:
+    """Return (schema, table, column) for every column of the tables and views
+    :func:`fetch_all_tables_and_views` returns, in column order."""
+    cur = conn.cursor()
+    await _exec(
+        cur,
+        "SELECT table_schema, table_name, column_name FROM information_schema.columns"
+        f" WHERE{_USER_SCHEMA} ORDER BY table_schema, table_name, ordinal_position",
+    )
+    return [(r[0], r[1], r[2]) for r in await cur.fetchall()]
+
+
 @_conn_cache
 async def fetch_column_names_and_types(
     conn: AsyncConnection, schema: str, table: str

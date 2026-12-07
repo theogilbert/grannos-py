@@ -25,6 +25,7 @@ from grannos.protocol import (
     EntityDescription,
     FieldDescription,
     IndexDescription,
+    NodeType,
     ReadResult,
     TableReference,
     WriteResult,
@@ -830,3 +831,36 @@ class TestExploreDescribeField:
             await driver.explore_describe([schema, table, "columns", "no_such_col"])
             is None
         )
+
+
+class TestExploreSymbols:
+    async def test_lists_a_table_and_a_view_before_their_columns(
+        self, driver: PostgresDriver, schema: str
+    ) -> None:
+        await driver.execute(f'CREATE TABLE "{schema}".users (id int, name text)', [])
+        await driver.execute(
+            f'CREATE VIEW "{schema}".names AS SELECT name FROM "{schema}".users', []
+        )
+        symbols = await driver.explore_symbols()
+        mine = [(s.name, s.type, s.path) for s in symbols if s.path[0] == schema]
+        assert mine == [
+            (f"{schema}.names", NodeType.VIEW, [schema, "names"]),
+            (f"{schema}.users", NodeType.TABLE, [schema, "users"]),
+            (
+                f"{schema}.names.name",
+                NodeType.COLUMN,
+                [schema, "names", "columns", "name"],
+            ),
+            (f"{schema}.users.id", NodeType.COLUMN, [schema, "users", "columns", "id"]),
+            (
+                f"{schema}.users.name",
+                NodeType.COLUMN,
+                [schema, "users", "columns", "name"],
+            ),
+        ]
+
+    async def test_leaves_out_system_schemas(self, driver: PostgresDriver) -> None:
+        symbols = await driver.explore_symbols()
+        assert not [
+            s for s in symbols if s.path[0] in ("pg_catalog", "information_schema")
+        ]

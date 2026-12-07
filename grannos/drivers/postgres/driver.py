@@ -11,6 +11,7 @@ from ...protocol import (
     DescribeResult,
     EntityDescription,
     ExploreItem,
+    ExploreSymbol,
     FieldDescription,
     IndexDescription,
     NodeType,
@@ -28,6 +29,7 @@ from ..base import (
     group_references_by_column,
     group_references_by_ref_column,
 )
+from ...explore_symbols import make_symbol
 from ..comments import blank_comments
 from .copy import (
     CopyFromCommand,
@@ -43,6 +45,8 @@ from .queries import (
     build_column_index_lists,
     build_preview_query,
     fetch_all_column_comments,
+    fetch_all_column_names,
+    fetch_all_tables_and_views,
     fetch_column_details,
     fetch_column_names_and_types,
     fetch_column_sample,
@@ -249,6 +253,25 @@ class PostgresDriver(PostgresMeta, BaseDriver):
         except Exception as exc:
             _maybe_raise_connection_lost(exc)
             raise
+
+    async def explore_symbols(self) -> list[ExploreSymbol]:
+        """List every table and view, then every column, in two catalog
+        queries over the schemas the root listing shows."""
+        try:
+            entities = await fetch_all_tables_and_views(self._conn)
+            columns = await fetch_all_column_names(self._conn)
+        except Exception as exc:
+            _maybe_raise_connection_lost(exc)
+            raise
+        return [
+            make_symbol(
+                self.FIND_PATHS, NodeType.VIEW if is_view else NodeType.TABLE, [sc, t]
+            )
+            for sc, t, is_view in entities
+        ] + [
+            make_symbol(self.FIND_PATHS, NodeType.COLUMN, [sc, t, "columns", c])
+            for sc, t, c in columns
+        ]
 
     async def _explore_list(self, path: list[str]) -> list[ExploreItem]:
         match path:
