@@ -13,6 +13,7 @@ from typing import Any, TypeVar
 import mssql_python
 
 from ...log import log_query
+from ..comments import blank_comments, first_word
 from ...explore_find import lowered_in, prefer_exact, scope_names
 from ...explore_symbols import make_symbol
 from ...protocol import (
@@ -33,6 +34,7 @@ from ...protocol import (
 from ..base import (
     BaseDriver,
     build_column_samples,
+    CallRowSource,
     check_cancelled,
     ConnectionLostError,
     DriverError,
@@ -42,6 +44,7 @@ from ..base import (
     group_references_by_column,
     group_references_by_ref_column,
     open_blocking,
+    read_all,
     run_blocking,
     SAMPLE_SCAN_ROWS,
 )
@@ -187,14 +190,37 @@ class SQLServerDriver(SQLServerMeta, BaseDriver):
         check_cancelled()
         log_query(logger, sql)  # the user's own statement: text only, no binds
         cur = self._conn.execute(sql, binds)
-        if cur.description is not None:
-            columns = [d[0] for d in cur.description]
-            rows: list[list[Any]] = [
-                [_render_lob(self._register_lob, v) for v in r]
-                for r in cur.fetchall()  # ty: ignore[missing-argument]
-            ]
+        if cur.description is None:
+            return WriteResult(rows_affected=max(cur.rowcount, 0))
+        columns = [d[0] for d in cur.description]
+        code = blank_comments(sql, line=("--",), block=True, quotes="'\"", escape=None)
+        if first_word(code) != "select":
+            # An OUTPUT clause or a CTE may front a write, and closing its
+            # cursor part-way would abort it: read every row now.
+            rows = self._fetch_sync(cur, None)
             return ReadResult(columns=columns, rows=rows, rows_total=len(rows))
-        return WriteResult(rows_affected=max(cur.rowcount, 0))
+        # Without MARS the connection runs nothing else while the cursor is
+        # open: exclusive, so the dispatcher closes it before another request.
+        source = CallRowSource(
+            columns,
+            lambda n: self._fetch(cur, n),
+            lambda: self._run(cur.close),
+            exclusive=True,
+        )
+        return ReadResult(columns=columns, rows=[], rows_total=None, source=source)
+
+    async def _fetch(self, cur: Any, n: int) -> list[list[Any]]:
+        try:
+            return await self._run(self._fetch_sync, cur, n)
+        except Exception as exc:
+            _maybe_raise_connection_lost(exc)
+            raise DriverError(str(exc)) from exc
+
+    def _fetch_sync(self, cur: Any, n: int | None) -> list[list[Any]]:
+        """Read `n` more rows of the user's result, or all of them for None."""
+        check_cancelled()
+        raw = cur.fetchall() if n is None else cur.fetchmany(n)
+        return [[_render_lob(self._register_lob, v) for v in r] for r in raw]
 
     async def explore_list(self, path: list[str]) -> list[ExploreItem]:
         """List child nodes at the given path in the SQL Server object tree.
@@ -353,8 +379,8 @@ class SQLServerDriver(SQLServerMeta, BaseDriver):
     async def explore_preview(self, path: list[str]) -> ReadResult | None:
         match path:
             case [schema, table]:
-                result = await self.execute(
-                    f"SELECT TOP 10 * FROM [{schema}].[{table}]", []
+                result = await read_all(
+                    await self.execute(f"SELECT TOP 10 * FROM [{schema}].[{table}]", [])
                 )
                 return result if isinstance(result, ReadResult) else None
             case _:

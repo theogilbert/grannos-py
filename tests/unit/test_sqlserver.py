@@ -8,7 +8,12 @@ from unittest.mock import MagicMock
 import mssql_python
 import pytest
 
-from grannos.drivers.base import ConnectionLostError, DriverError, DriverSettings
+from grannos.drivers.base import (
+    ConnectionLostError,
+    DriverError,
+    DriverSettings,
+    read_all,
+)
 from grannos.drivers.sqlserver import driver as sqlserver
 from grannos.drivers.sqlserver.driver import (
     SQLServerDriver,
@@ -30,6 +35,10 @@ def _make_driver(cur: MagicMock) -> SQLServerDriver:
     conn = MagicMock()
     conn.execute.return_value = cur
     return SQLServerDriver({}, conn, DriverSettings())
+
+
+async def read_all_of(driver: SQLServerDriver, query: str) -> object:
+    return await read_all(await driver.execute(query, []))
 
 
 def _null_register_lob(value: object, text: str) -> LobPlaceholder:
@@ -57,14 +66,48 @@ class TestExecuteRendersLobs:
     def test_replaces_binary_values_with_placeholders(self) -> None:
         cur = MagicMock()
         cur.description = [("ID",), ("DATA",)]
-        cur.fetchall.return_value = [(1, b"\x00\x01")]
+        cur.fetchmany.side_effect = [[(1, b"\x00\x01")], []]
         driver = _make_driver(cur)
-        result = asyncio.run(driver.execute("SELECT id, data FROM t", []))
+        result = asyncio.run(read_all_of(driver, "SELECT id, data FROM t"))
         assert isinstance(result, ReadResult)
         [[_, lob]] = result.rows
         assert isinstance(lob, LobPlaceholder)
         assert lob.text == "VARBINARY (2 bytes)"
         assert lob.ref is not None
+
+
+class TestExecutePaging:
+    def test_select_is_read_lazily_holding_the_connection(self) -> None:
+        cur = MagicMock()
+        cur.description = [("ID",)]
+        driver = _make_driver(cur)
+        result = asyncio.run(driver.execute("-- note\nSELECT id FROM t", []))
+        assert isinstance(result, ReadResult)
+        assert result.source is not None
+        assert result.source.exclusive
+        cur.fetchall.assert_not_called()
+
+    def test_closing_a_select_result_closes_its_cursor(self) -> None:
+        cur = MagicMock()
+        cur.description = [("ID",)]
+        driver = _make_driver(cur)
+        result = asyncio.run(driver.execute("SELECT id FROM t", []))
+        assert isinstance(result, ReadResult)
+        assert result.source is not None
+        asyncio.run(result.source.close())
+        cur.close.assert_called_once()
+
+    def test_output_clause_rows_are_read_whole(self) -> None:
+        cur = MagicMock()
+        cur.description = [("ID",)]
+        cur.fetchall.return_value = [(1,), (2,)]
+        driver = _make_driver(cur)
+        result = asyncio.run(
+            driver.execute("INSERT INTO t OUTPUT inserted.id VALUES (1), (2)", [])
+        )
+        assert isinstance(result, ReadResult)
+        assert result.source is None
+        assert result.rows == [[1], [2]]
 
 
 class TestConnectionLostTranslation:

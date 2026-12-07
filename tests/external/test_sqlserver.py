@@ -19,7 +19,7 @@ from collections.abc import AsyncGenerator
 
 import pytest
 
-from grannos.drivers.base import ConnectionLostError, DriverSettings
+from grannos.drivers.base import ConnectionLostError, DriverSettings, read_all
 from grannos.drivers.sqlserver.driver import SQLServerDriver
 from grannos.protocol import (
     EntityDescription,
@@ -81,7 +81,7 @@ class TestExecute:
     async def test_should_return_columns_and_rows(
         self, driver: SQLServerDriver
     ) -> None:
-        result = await driver.execute("SELECT 1 AS n, 'hello' AS s", [])
+        result = await read_all(await driver.execute("SELECT 1 AS n, 'hello' AS s", []))
         assert isinstance(result, ReadResult)
         assert result.columns == ["n", "s"]
         assert result.rows == [[1, "hello"]]
@@ -90,8 +90,8 @@ class TestExecute:
         self, driver: SQLServerDriver, table: str
     ) -> None:
         await driver.execute(f"CREATE TABLE dbo.{table} (id INT, val VARCHAR(50))", [])
-        result = await driver.execute(
-            f"INSERT INTO dbo.{table} VALUES (?, ?)", [1, "hello"]
+        result = await read_all(
+            await driver.execute(f"INSERT INTO dbo.{table} VALUES (?, ?)", [1, "hello"])
         )
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 1
@@ -102,7 +102,7 @@ class TestExecute:
         await driver.execute(f"CREATE TABLE dbo.{table} (id INT)", [])
         await driver.execute(f"INSERT INTO dbo.{table} VALUES (?)", [1])
         await driver.execute(f"INSERT INTO dbo.{table} VALUES (?)", [2])
-        result = await driver.execute(f"DELETE FROM dbo.{table}", [])
+        result = await read_all(await driver.execute(f"DELETE FROM dbo.{table}", []))
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 2
 
@@ -111,7 +111,7 @@ class TestExecute:
     ) -> None:
         await driver.execute(f"CREATE TABLE dbo.{table} (id INT, val VARCHAR(50))", [])
         await driver.execute(f"INSERT INTO dbo.{table} VALUES (?, ?)", [1, "hello"])
-        result = await driver.execute(f"SELECT * FROM dbo.{table}", [])
+        result = await read_all(await driver.execute(f"SELECT * FROM dbo.{table}", []))
         assert isinstance(result, ReadResult)
         assert result.columns == ["id", "val"]
         assert result.rows == [[1, "hello"]]
@@ -129,7 +129,7 @@ class TestCancel:
     async def test_should_abort_running_query_on_server(
         self, driver: SQLServerDriver
     ) -> None:
-        result = await driver.execute("SELECT @@SPID", [])
+        result = await read_all(await driver.execute("SELECT @@SPID", []))
         assert isinstance(result, ReadResult)
         spid = result.rows[0][0]
         task = asyncio.create_task(driver.execute(self.SLOW, []))
@@ -141,11 +141,13 @@ class TestCancel:
         monitor = await SQLServerDriver.create(_params(), DriverSettings())
         try:
             for _ in range(10):  # the server notices the dropped link shortly
-                result = await monitor.execute(
-                    # The freed session id may be the monitor's own by now.
-                    "SELECT COUNT(*) FROM sys.dm_exec_requests"
-                    " WHERE session_id = ? AND session_id <> @@SPID",
-                    [spid],
+                result = await read_all(
+                    await monitor.execute(
+                        # The freed session id may be the monitor's own by now.
+                        "SELECT COUNT(*) FROM sys.dm_exec_requests"
+                        " WHERE session_id = ? AND session_id <> @@SPID",
+                        [spid],
+                    )
                 )
                 assert isinstance(result, ReadResult)
                 if result.rows == [[0]]:
@@ -167,7 +169,7 @@ class TestCancel:
         with pytest.raises(ConnectionLostError):
             await driver.execute("SELECT 1", [])
         await driver.reconnect()
-        result = await driver.execute("SELECT 1", [])
+        result = await read_all(await driver.execute("SELECT 1", []))
         assert isinstance(result, ReadResult)
         assert result.rows == [[1]]
 
@@ -780,3 +782,35 @@ class TestExploreSymbols:
             (f"dbo.{table}.name", NodeType.COLUMN, ["dbo", table, "columns", "name"]),
             (f"dbo.{view}.name", NodeType.COLUMN, ["dbo", view, "columns", "name"]),
         ]
+
+
+class TestPaging:
+    async def test_select_rows_are_read_a_page_at_a_time(
+        self, driver: SQLServerDriver
+    ) -> None:
+        result = await driver.execute(
+            "SELECT n FROM (VALUES (1), (2), (3), (4), (5)) AS v(n) ORDER BY n", []
+        )
+        assert isinstance(result, ReadResult)
+        assert result.source is not None
+        assert await result.source.fetch(2) == ([[1], [2]], True)
+        assert await result.source.fetch(2) == ([[3], [4]], True)
+        await result.source.close()
+        # The connection serves the next statement once the result is closed.
+        after = await read_all(await driver.execute("SELECT 42", []))
+        assert isinstance(after, ReadResult)
+        assert after.rows == [[42]]
+
+    async def test_output_rows_left_unread_are_still_written(
+        self, driver: SQLServerDriver, table: str
+    ) -> None:
+        await driver.execute(f"CREATE TABLE dbo.{table} (id INT)", [])
+        result = await driver.execute(
+            f"INSERT INTO dbo.{table} OUTPUT inserted.id VALUES (1), (2), (3)", []
+        )
+        assert isinstance(result, ReadResult)
+        count = await read_all(
+            await driver.execute(f"SELECT COUNT(*) FROM dbo.{table}", [])
+        )
+        assert isinstance(count, ReadResult)
+        assert count.rows == [[3]]
