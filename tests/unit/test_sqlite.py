@@ -3,7 +3,7 @@
 import asyncio
 import sqlite3
 
-from grannos.drivers.base import DriverSettings
+from grannos.drivers.base import DriverSettings, read_all
 from grannos.drivers.sqlite.driver import SQLiteDriver, _render_lob
 from grannos.protocol import LobPlaceholder, ReadResult
 
@@ -15,6 +15,10 @@ def _make_driver() -> SQLiteDriver:
 
 def _null_register_lob(value: object, text: str) -> LobPlaceholder:
     return LobPlaceholder(text=text)
+
+
+async def read_all_of(driver: SQLiteDriver, query: str) -> object:
+    return await read_all(await driver.execute(query, []))
 
 
 class TestRenderLob:
@@ -39,7 +43,7 @@ class TestExecuteRendersLobs:
         driver = _make_driver()
         asyncio.run(driver.execute("CREATE TABLE t (id INTEGER, data BLOB)", []))
         asyncio.run(driver.execute("INSERT INTO t VALUES (?, ?)", [1, b"\x00\x01"]))
-        result = asyncio.run(driver.execute("SELECT id, data FROM t", []))
+        result = asyncio.run(read_all_of(driver, "SELECT id, data FROM t"))
         assert isinstance(result, ReadResult)
         [[_, lob]] = result.rows
         assert isinstance(lob, LobPlaceholder)

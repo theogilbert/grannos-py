@@ -5,6 +5,8 @@ from collections.abc import AsyncGenerator
 
 import pytest
 
+from grannos.drivers.base import read_all
+
 from grannos.drivers.base import DriverSettings
 from grannos.drivers.sqlite.driver import SQLiteDriver
 from grannos.explore_cache import CachingDriver, ConnectionCache
@@ -30,7 +32,7 @@ async def driver() -> AsyncGenerator[SQLiteDriver, None]:
 
 class TestExecute:
     async def test_should_return_columns_and_rows(self, driver: SQLiteDriver) -> None:
-        result = await driver.execute("SELECT 1 AS n, 'a' AS s", [])
+        result = await read_all(await driver.execute("SELECT 1 AS n, 'a' AS s", []))
         assert isinstance(result, ReadResult)
         assert result.columns == ["n", "s"]
         assert result.rows == [[1, "a"]]
@@ -39,7 +41,9 @@ class TestExecute:
         self, driver: SQLiteDriver
     ) -> None:
         await driver.execute("CREATE TABLE t (id INTEGER, val TEXT)", [])
-        result = await driver.execute("INSERT INTO t VALUES (?, ?)", [1, "hello"])
+        result = await read_all(
+            await driver.execute("INSERT INTO t VALUES (?, ?)", [1, "hello"])
+        )
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 1
 
@@ -49,7 +53,7 @@ class TestExecute:
         await driver.execute("CREATE TABLE t (id INTEGER, val TEXT)", [])
         await driver.execute("INSERT INTO t VALUES (1, 'a')", [])
         await driver.execute("INSERT INTO t VALUES (2, 'b')", [])
-        result = await driver.execute("UPDATE t SET val = 'x'", [])
+        result = await read_all(await driver.execute("UPDATE t SET val = 'x'", []))
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 2
 
@@ -59,7 +63,7 @@ class TestExecute:
         await driver.execute("CREATE TABLE t (id INTEGER)", [])
         await driver.execute("INSERT INTO t VALUES (1)", [])
         await driver.execute("INSERT INTO t VALUES (2)", [])
-        result = await driver.execute("DELETE FROM t WHERE id = 1", [])
+        result = await read_all(await driver.execute("DELETE FROM t WHERE id = 1", []))
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 1
 
@@ -68,7 +72,7 @@ class TestExecute:
     ) -> None:
         await driver.execute("CREATE TABLE t (id INTEGER, val TEXT)", [])
         await driver.execute("INSERT INTO t VALUES (?, ?)", [1, "hello"])
-        result = await driver.execute("SELECT * FROM t", [])
+        result = await read_all(await driver.execute("SELECT * FROM t", []))
         assert isinstance(result, ReadResult)
         assert result.columns == ["id", "val"]
         assert result.rows == [[1, "hello"]]
@@ -650,7 +654,7 @@ class TestCancel:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, timeout=5)
-        result = await driver.execute("SELECT 1", [])
+        result = await read_all(await driver.execute("SELECT 1", []))
         assert isinstance(result, ReadResult)
         assert result.rows == [[1]]
 
@@ -669,3 +673,58 @@ class TestExploreSymbols:
             ("users.id", NodeType.COLUMN, ["users", "columns", "id"]),
             ("users.name", NodeType.COLUMN, ["users", "columns", "name"]),
         ]
+
+
+class TestPaging:
+    async def test_select_rows_are_read_a_page_at_a_time(
+        self, driver: SQLiteDriver
+    ) -> None:
+        result = await driver.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5)"
+            " SELECT i FROM n",
+            [],
+        )
+        assert isinstance(result, ReadResult)
+        assert result.source is not None
+        assert await result.source.fetch(2) == ([[1], [2]], True)
+        assert await result.source.fetch(2) == ([[3], [4]], True)
+        assert await result.source.fetch(2) == ([[5]], False)
+        await result.source.close()
+
+    async def test_other_statements_run_while_a_result_is_open(
+        self, driver: SQLiteDriver
+    ) -> None:
+        await driver.execute("CREATE TABLE t (id INTEGER)", [])
+        await driver.execute("INSERT INTO t VALUES (1), (2), (3)", [])
+        result = await driver.execute("SELECT id FROM t ORDER BY id", [])
+        assert isinstance(result, ReadResult)
+        assert result.source is not None
+        assert await result.source.fetch(1) == ([[1]], True)
+        assert [i.name for i in await driver.explore_list([])] == ["t"]
+        assert await result.source.fetch(5) == ([[2], [3]], False)
+        await result.source.close()
+
+    async def test_returning_rows_left_unread_are_still_written(
+        self, driver: SQLiteDriver
+    ) -> None:
+        await driver.execute("CREATE TABLE t (id INTEGER)", [])
+        result = await driver.execute(
+            "INSERT INTO t VALUES (1), (2), (3) RETURNING id", []
+        )
+        assert isinstance(result, ReadResult)
+        assert result.source is not None
+        await result.source.fetch(1)
+        await result.source.close()
+        count = await read_all(await driver.execute("SELECT count(*) FROM t", []))
+        assert isinstance(count, ReadResult)
+        assert count.rows == [[3]]
+
+
+class TestExplorePreview:
+    async def test_should_return_the_table_rows(self, driver: SQLiteDriver) -> None:
+        await driver.execute("CREATE TABLE t (id INTEGER)", [])
+        await driver.execute("INSERT INTO t VALUES (1), (2)", [])
+        result = await driver.explore_preview(["t"])
+        assert result is not None
+        assert result.rows == [[1], [2]]
+        assert result.source is None

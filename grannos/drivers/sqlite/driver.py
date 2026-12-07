@@ -25,6 +25,7 @@ from ...protocol import (
 )
 from ..base import (
     BaseDriver,
+    CallRowSource,
     check_cancelled,
     DriverError,
     DriverSettings,
@@ -33,6 +34,7 @@ from ..base import (
     group_references_by_column,
     group_references_by_ref_column,
     open_blocking,
+    read_all,
     run_blocking,
 )
 from .meta import SQLiteMeta
@@ -132,11 +134,23 @@ class SQLiteDriver(SQLiteMeta, BaseDriver):
         cur = self._sql(sql, binds, private=True)
         if cur.description is not None:
             columns = [d[0] for d in cur.description]
-            rows: list[list[Any]] = [
-                [_render_lob(self._register_lob, v) for v in r] for r in cur.fetchall()
-            ]
-            return ReadResult(columns=columns, rows=rows, rows_total=len(rows))
+            # SQLite makes a statement's changes on its first step, so a
+            # RETURNING result left unread has still written every row.
+            # Other statements may run on the connection meanwhile: each has a
+            # cursor of its own.
+            source = CallRowSource(
+                columns,
+                lambda n: self._run(self._fetch_sync, cur, n),
+                lambda: self._run(cur.close),
+            )
+            return ReadResult(columns=columns, rows=[], rows_total=None, source=source)
         return WriteResult(rows_affected=max(cur.rowcount, 0))
+
+    def _fetch_sync(self, cur: sqlite3.Cursor, n: int) -> list[list[Any]]:
+        check_cancelled()
+        return [
+            [_render_lob(self._register_lob, v) for v in r] for r in cur.fetchmany(n)
+        ]
 
     async def explore_list(self, path: list[str]) -> list[ExploreItem]:
         """List child nodes at the given path in the SQLite object tree.
@@ -245,7 +259,9 @@ class SQLiteDriver(SQLiteMeta, BaseDriver):
     async def explore_preview(self, path: list[str]) -> ReadResult | None:
         match path:
             case [table]:
-                result = await self.execute(f"SELECT * FROM {table} LIMIT 10", [])
+                result = await read_all(
+                    await self.execute(f"SELECT * FROM {table} LIMIT 10", [])
+                )
                 return result if isinstance(result, ReadResult) else None
             case _:
                 return None
