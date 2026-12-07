@@ -1497,3 +1497,72 @@ class TestExploreSymbols:
     async def test_leaves_out_system_schemas(self, driver: OracleDriver) -> None:
         symbols = await driver.explore_symbols()
         assert not [s for s in symbols if s.path[0] in ("SYS", "SYSTEM")]
+
+
+@pytest.fixture
+async def system_driver() -> AsyncGenerator[OracleDriver, None]:
+    """A driver logged in as SYSTEM, whose own schema Oracle maintains."""
+    pytest.importorskip("oracledb")
+    password = os.environ.get("ORACLE_SYSTEM_PASSWORD", "")
+    if not password:
+        pytest.skip("ORACLE_SYSTEM_PASSWORD not set; skipping login-schema tests")
+    try:
+        d = await OracleDriver.create(
+            {**_params(), "user": "system", "password": password}, DriverSettings()
+        )
+    except Exception as exc:
+        pytest.skip(f"Oracle not available as SYSTEM: {exc}")
+    yield d
+    await d.disconnect()
+
+
+@pytest.fixture
+async def system_table(system_driver: OracleDriver) -> AsyncGenerator[str, None]:
+    """A table created in SYSTEM, dropped on teardown."""
+    name = "T_" + uuid.uuid4().hex[:12].upper()
+    await system_driver.execute(f"CREATE TABLE {name} (ID NUMBER)", [])
+    yield name
+    await system_driver.execute(f"DROP TABLE {name} PURGE", [])
+
+
+class TestMaintainedLoginSchema:
+    """A login whose own schema Oracle maintains (SYSTEM) still sees the
+    tables it creates there, without Oracle's own."""
+
+    async def test_root_lists_the_login_schema(
+        self, system_driver: OracleDriver
+    ) -> None:
+        names = [i.name for i in await system_driver.explore_list([])]
+        assert "SYSTEM" in names
+        assert "SYS" not in names
+
+    async def test_login_schema_lists_user_tables_only(
+        self, system_driver: OracleDriver, system_table: str
+    ) -> None:
+        names = [i.name for i in await system_driver.explore_list(["SYSTEM"])]
+        assert system_table in names
+        assert "HELP" not in names
+
+    async def test_find_resolves_a_table_in_the_login_schema(
+        self, system_driver: OracleDriver, system_table: str
+    ) -> None:
+        paths = await system_driver.explore_find(
+            NodeType.TABLE, system_table.lower(), []
+        )
+        assert paths == [["SYSTEM", system_table]]
+
+    async def test_find_skips_oracle_tables_in_the_login_schema(
+        self, system_driver: OracleDriver
+    ) -> None:
+        assert await system_driver.explore_find(NodeType.TABLE, "HELP", []) == []
+
+    async def test_symbols_include_the_login_schema_tables_and_columns(
+        self, system_driver: OracleDriver, system_table: str
+    ) -> None:
+        names = {s.name for s in await system_driver.explore_symbols()}
+        assert f"SYSTEM.{system_table}" in names
+        assert f"SYSTEM.{system_table}.ID" in names
+        assert "SYSTEM.HELP" not in names
+
+    async def test_other_logins_do_not_list_system(self, driver: OracleDriver) -> None:
+        assert "SYSTEM" not in [i.name for i in await driver.explore_list([])]

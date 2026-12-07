@@ -499,7 +499,9 @@ class OracleDriver(OracleMeta, BaseDriver):
                 ]
 
             case [schema]:
-                pairs = await fetch_tables_and_views(self._conn, schema.upper())
+                pairs = await fetch_tables_and_views(
+                    self._conn, schema.upper(), self._has_oracle_maintained
+                )
                 return [
                     ExploreItem(name=name, type=kind, expandable=True)
                     for name, kind in pairs

@@ -13,6 +13,9 @@ from ...log import log_query
 from ...protocol import IndexDescription, IndexKeyField, LobPlaceholder, TableReference
 from ..base import SAMPLE_SCAN_ROWS
 
+_CURRENT_SCHEMA = "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')"
+"""The session's own schema, which the tree shows even when it is a system one."""
+
 # Pre-12c fallback: ORACLE_MAINTAINED column doesn't exist before 12.1, so we
 # exclude known system schemas by name instead.
 _PRE12_SYSTEM_SCHEMAS_SQL = ", ".join(
@@ -314,19 +317,24 @@ def build_preview_query(schema: str, table: str) -> str:
 async def fetch_schemas(
     conn: AsyncConnection, has_oracle_maintained: bool
 ) -> list[str]:
-    """Return non-system schema names, ordered alphabetically."""
+    """Return non-system schema names, ordered alphabetically, plus the
+    session's own schema even when it is a system one: a user logged in as
+    SYSTEM creates unqualified tables there, and must be able to browse them
+    (:func:`_user_object_filter` then hides Oracle's own objects in it)."""
     cur = conn.cursor()
     if has_oracle_maintained:
         await _exec(
             cur,
             "SELECT USERNAME FROM ALL_USERS"
-            " WHERE ORACLE_MAINTAINED = 'N' ORDER BY USERNAME",
+            f" WHERE ORACLE_MAINTAINED = 'N' OR USERNAME = {_CURRENT_SCHEMA}"
+            " ORDER BY USERNAME",
         )
     else:
         await _exec(
             cur,
             "SELECT USERNAME FROM ALL_USERS"
             f" WHERE USERNAME NOT IN ({_PRE12_SYSTEM_SCHEMAS_SQL})"
+            f" OR USERNAME = {_CURRENT_SCHEMA}"
             " ORDER BY USERNAME",
         )
     return [r[0] for r in await cur.fetchall()]
@@ -334,15 +342,18 @@ async def fetch_schemas(
 
 @_conn_cache
 async def fetch_tables_and_views(
-    conn: AsyncConnection, schema: str
+    conn: AsyncConnection, schema: str, has_oracle_maintained: bool
 ) -> list[tuple[str, str]]:
-    """Return (name, type) pairs for all tables and views in *schema*."""
+    """Return (name, type) pairs for the tables and views in *schema*, less
+    the ones Oracle maintains (see :func:`_user_object_filter`)."""
     cur = conn.cursor()
     await _exec(
         cur,
         "SELECT TABLE_NAME AS N, 'table' AS T FROM ALL_TABLES WHERE OWNER = :1"
+        f"{_user_object_filter('OWNER', 'TABLE_NAME', has_oracle_maintained)}"
         " UNION ALL"
         " SELECT VIEW_NAME, 'view' FROM ALL_VIEWS WHERE OWNER = :2"
+        f"{_user_object_filter('OWNER', 'VIEW_NAME', has_oracle_maintained)}"
         " ORDER BY 1",
         [schema, schema],
     )
@@ -401,8 +412,10 @@ async def fetch_all_tables_and_views(
         cur,
         "SELECT OWNER, TABLE_NAME, 0 FROM ALL_TABLES"
         f" WHERE 1 = 1{_owner_filter('OWNER', has_oracle_maintained)}"
+        f"{_user_object_filter('OWNER', 'TABLE_NAME', has_oracle_maintained)}"
         " UNION ALL SELECT OWNER, VIEW_NAME, 1 FROM ALL_VIEWS"
         f" WHERE 1 = 1{_owner_filter('OWNER', has_oracle_maintained)}"
+        f"{_user_object_filter('OWNER', 'VIEW_NAME', has_oracle_maintained)}"
         " ORDER BY 1, 2",
     )
     return [(r[0], r[1], bool(r[2])) for r in await cur.fetchall()]
@@ -431,10 +444,29 @@ def _owner_filter(column: str, has_oracle_maintained: bool) -> str:
     apart and the whole find stays one round trip."""
     if has_oracle_maintained:
         return (
-            f" AND {column} IN"
+            f" AND ({column} IN"
             " (SELECT USERNAME FROM ALL_USERS WHERE ORACLE_MAINTAINED = 'N')"
+            f" OR {column} = {_CURRENT_SCHEMA})"
         )
-    return f" AND {column} NOT IN ({_PRE12_SYSTEM_SCHEMAS_SQL})"
+    return (
+        f" AND ({column} NOT IN ({_PRE12_SYSTEM_SCHEMAS_SQL})"
+        f" OR {column} = {_CURRENT_SCHEMA})"
+    )
+
+
+def _user_object_filter(owner: str, name: str, has_oracle_maintained: bool) -> str:
+    """Return an AND-predicate dropping the objects Oracle maintains, for the
+    session's own schema when that is a system one (see :func:`fetch_schemas`):
+    SYSTEM holds the user's tables beside dozens of Oracle's. A no-op in a
+    user schema, which holds no such objects, and before 12c, which does not
+    flag them."""
+    if not has_oracle_maintained:
+        return ""
+    return (
+        " AND NOT EXISTS (SELECT 1 FROM ALL_OBJECTS MO"
+        f" WHERE MO.OWNER = {owner} AND MO.OBJECT_NAME = {name}"
+        " AND MO.ORACLE_MAINTAINED = 'Y')"
+    )
 
 
 def _in_binds(values: tuple[str, ...], start: int) -> str:
@@ -484,6 +516,7 @@ def _find_object_branch(
         f"SELECT OWNER, {name_column} FROM {view}"
         f" WHERE {name_column} IN ({_in_binds(names, start)})"
         f"{_owner_filter('OWNER', has_oracle_maintained)}"
+        f"{_user_object_filter('OWNER', name_column, has_oracle_maintained)}"
         f"{_scope_filter('OWNER', schemas, binds)}"
     )
 
@@ -521,6 +554,7 @@ def _find_synonym_branch(
         f" WHERE S.SYNONYM_NAME IN ({_in_binds(names, start)})"
         " AND S.DB_LINK IS NULL"
         f"{_owner_filter('S.TABLE_OWNER', has_oracle_maintained)}"
+        f"{_user_object_filter('S.TABLE_OWNER', 'S.TABLE_NAME', has_oracle_maintained)}"
         " AND (EXISTS (SELECT 1 FROM ALL_TABLES T"
         " WHERE T.OWNER = S.TABLE_OWNER AND T.TABLE_NAME = S.TABLE_NAME)"
         " OR EXISTS (SELECT 1 FROM ALL_VIEWS V"
@@ -596,6 +630,7 @@ async def fetch_find_columns(
         "SELECT OWNER, TABLE_NAME, COLUMN_NAME FROM ALL_TAB_COLUMNS"
         f" WHERE COLUMN_NAME IN ({_in_binds(names, 1)})"
         f"{_owner_filter('OWNER', has_oracle_maintained)}"
+        f"{_user_object_filter('OWNER', 'TABLE_NAME', has_oracle_maintained)}"
         f"{_scope_filter('OWNER', schemas, binds)}"
         f"{_scope_filter('TABLE_NAME', tables, binds)}"
         " ORDER BY 1, 2, 3",
@@ -633,6 +668,7 @@ async def fetch_find_indexes(
         "SELECT TABLE_OWNER, TABLE_NAME, INDEX_NAME FROM ALL_INDEXES"
         f" WHERE INDEX_NAME IN ({_in_binds(names, 1)})"
         f"{_owner_filter('TABLE_OWNER', has_oracle_maintained)}"
+        f"{_user_object_filter('TABLE_OWNER', 'TABLE_NAME', has_oracle_maintained)}"
         f"{_scope_filter('TABLE_OWNER', schemas, binds)}"
         f"{_scope_filter('TABLE_NAME', tables, binds)}"
         " ORDER BY 1, 2, 3",
