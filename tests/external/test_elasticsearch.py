@@ -22,6 +22,7 @@ from grannos.drivers.elasticsearch.driver import ElasticsearchDriver
 from grannos.protocol import (
     EntityDescription,
     FieldDescription,
+    NodeType,
     ReadResult,
     SearchScope,
 )
@@ -483,3 +484,29 @@ class TestHistogram:
     ) -> None:
         with pytest.raises(DriverError, match="Dev Tools"):
             await dev_tools_driver.histogram(f"GET /{_INDEX}/_search", 4)
+
+
+class TestExploreSymbols:
+    async def test_lists_indices_and_aliases_before_fields(
+        self, driver: ElasticsearchDriver
+    ) -> None:
+        alias = f"{_INDEX}_alias"
+        await driver._client.indices.put_alias(index=_INDEX, name=alias)
+        symbols = await driver.explore_symbols()
+        mine = [(s.name, s.type) for s in symbols if s.name.startswith(_INDEX)]
+        assert mine == [
+            (_INDEX, NodeType.INDEX),
+            (alias, NodeType.ALIAS),
+            (f"{_INDEX}.created_at", NodeType.FIELD),
+            (f"{_INDEX}.name", NodeType.FIELD),
+            (f"{_INDEX}.status", NodeType.FIELD),
+            (f"{_INDEX}.total", NodeType.FIELD),
+        ]
+
+    async def test_field_symbol_paths_resolve_in_the_tree(
+        self, driver: ElasticsearchDriver
+    ) -> None:
+        symbols = await driver.explore_symbols()
+        field = next(s for s in symbols if s.name == f"{_INDEX}.status")
+        assert field.path == ["indices", _INDEX, "mappings", "status"]
+        assert await driver.explore_describe(field.path) is not None

@@ -11,10 +11,12 @@ from typing import Any
 import elasticsearch
 
 from ...log import log_query
+from ...explore_symbols import make_symbol
 from ...protocol import (
     EntityDescription,
     ExecuteMessage,
     ExploreItem,
+    ExploreSymbol,
     FieldDescription,
     HistogramBucket,
     HistogramResult,
@@ -678,6 +680,33 @@ class ElasticsearchDriver(ElasticsearchMeta, BaseDriver):
                 ]
             case _:
                 return []
+
+    async def explore_symbols(self) -> list[ExploreSymbol]:
+        """List every index and alias the tree shows, then every index's
+        fields, reading all the mappings in one call rather than one per index."""
+        with self._explore_errors([]):
+            indices = [i.name for i in await self._explore_list([_INDICES])]
+            aliases = [a.name for a in await self._explore_list([_ALIASES])]
+            fields: list[list[str]] = []
+            if indices:
+                log_query(logger, "indices.get_mapping *")
+                resp = await self._client.indices.get_mapping(index="*")
+                for index in indices:
+                    found: dict[str, str] = {}
+                    mappings = resp.get(index, {}).get("mappings", {})
+                    _flatten_fields(mappings.get("properties", {}), "", found)
+                    fields += [[_INDICES, index, "mappings", f] for f in found]
+        return (
+            [
+                make_symbol(self.FIND_PATHS, NodeType.INDEX, [_INDICES, i])
+                for i in indices
+            ]
+            + [
+                make_symbol(self.FIND_PATHS, NodeType.ALIAS, [_ALIASES, a])
+                for a in aliases
+            ]
+            + [make_symbol(self.FIND_PATHS, NodeType.FIELD, path) for path in fields]
+        )
 
     async def explore_describe(
         self, path: list[str]
