@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import uuid
 from typing import Any
 
 import psycopg
@@ -21,6 +22,7 @@ from ...protocol import (
 )
 from ..base import (
     BaseDriver,
+    CallRowSource,
     ConnectionLostError,
     DriverError,
     DriverSettings,
@@ -28,9 +30,10 @@ from ..base import (
     find_reference,
     group_references_by_column,
     group_references_by_ref_column,
+    read_all,
 )
 from ...explore_symbols import make_symbol
-from ..comments import blank_comments
+from ..comments import blank_comments, first_word
 from .copy import (
     CopyFromCommand,
     CopyToCommand,
@@ -179,20 +182,102 @@ class PostgresDriver(PostgresMeta, BaseDriver):
         params = binds or None
 
         try:
+            if _cursorable(code):
+                result = await self._execute_cursor(query, code, params)
+                if result is not None:
+                    return result
             cur = self._conn.cursor()
             await _exec(cur, sql.SQL(query), params, private=True)  # ty: ignore[invalid-argument-type]
             prop = _set_property(code)
             if prop is not None:
                 self._session_statements[prop] = query
             if cur.description is not None:
+                # The whole result is already in libpq's memory (a client-side
+                # cursor), so paging it saves converting and sending the rows
+                # nobody reads, and the connection stays free meanwhile.
                 columns = [d.name for d in cur.description]
-                rows = [
-                    [render_lob(self._register_lob, v) for v in r]
-                    for r in await cur.fetchall()
-                ]
-                return ReadResult(columns=columns, rows=rows, rows_total=len(rows))
+                source = CallRowSource(
+                    columns, lambda n: self._fetch_rows(cur.fetchmany(n))
+                )
+                return ReadResult(
+                    columns=columns, rows=[], rows_total=None, source=source
+                )
             invalidate_cache(self._conn)
             return WriteResult(rows_affected=max(cur.rowcount, 0))
+        except Exception as exc:
+            _maybe_raise_connection_lost(exc)
+            if isinstance(exc, psycopg.Error):
+                raise DriverError(str(exc).strip()) from exc
+            raise
+
+    async def _execute_cursor(
+        self, query: str, code: str, params: list[Any] | None
+    ) -> ReadResult | None:
+        """Run a lone read as a named server-side cursor, read a page at a time.
+
+        The server computes rows only as the pages are fetched, so a large
+        result costs neither the database nor this process more than the pages
+        read. A cursor lives in a transaction, which this opens and the source
+        ends when it is closed — so the connection must not be in one already
+        (the user's own, opened with BEGIN), and the source is exclusive:
+        another statement failing inside the transaction would abort it.
+
+        Returns:
+            The result, or None when the statement cannot be run as a cursor
+            (``SELECT ... INTO``, say) and should go the ordinary way. A cursor
+            is only declared here, so the statement has not run yet.
+        """
+        if self._conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+            return None
+        end = len(code.rstrip())
+        if end and code[end - 1] == ";":
+            query = query[: end - 1]
+        await _exec(self._conn.cursor(), "BEGIN")
+        cur = self._conn.cursor(name=f"grannos_{uuid.uuid4().hex[:12]}")
+        try:
+            await _exec(cur, sql.SQL(query), params, private=True)  # ty: ignore[invalid-argument-type]
+        except psycopg.errors.QueryCanceled:
+            await self._end_transaction()
+            raise
+        except psycopg.Error as exc:
+            _maybe_raise_connection_lost(exc)
+            await self._end_transaction()
+            return None
+        except BaseException:
+            await self._end_transaction()
+            raise
+        columns = [d.name for d in cur.description or []]
+
+        async def release() -> None:
+            try:
+                await cur.close()
+            finally:
+                await self._end_transaction()
+
+        source = CallRowSource(
+            columns,
+            lambda n: self._fetch_rows(cur.fetchmany(n)),
+            release,
+            exclusive=True,
+        )
+        return ReadResult(columns=columns, rows=[], rows_total=None, source=source)
+
+    async def _end_transaction(self) -> None:
+        """End the transaction a cursor was opened in: commit it as autocommit
+        would have, or roll it back if a statement in it failed."""
+        status = self._conn.info.transaction_status
+        if status == psycopg.pq.TransactionStatus.INTRANS:
+            await _exec(self._conn.cursor(), "COMMIT")
+        elif status == psycopg.pq.TransactionStatus.INERROR:
+            await _exec(self._conn.cursor(), "ROLLBACK")
+
+    def _render_row(self, row: Any) -> list[Any]:
+        return [render_lob(self._register_lob, v) for v in row]
+
+    async def _fetch_rows(self, rows: Any) -> list[list[Any]]:
+        """Render rows a client-side cursor has handed over."""
+        try:
+            return [self._render_row(r) for r in await rows]
         except Exception as exc:
             _maybe_raise_connection_lost(exc)
             if isinstance(exc, psycopg.Error):
@@ -314,7 +399,9 @@ class PostgresDriver(PostgresMeta, BaseDriver):
     async def explore_preview(self, path: list[str]) -> ReadResult | None:
         match path:
             case [schema, table]:
-                result = await self.execute(build_preview_query(schema, table))
+                result = await read_all(
+                    await self.execute(build_preview_query(schema, table))
+                )
                 return result if isinstance(result, ReadResult) else None
             case _:
                 return None
@@ -499,6 +586,35 @@ class PostgresDriver(PostgresMeta, BaseDriver):
 _SET_RE = re.compile(
     r"(?is)^\s*SET\s+(?:SESSION\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|\bTO\b)\s*"
 )
+
+
+_CURSOR_KEYWORDS = {"select", "values", "table"}
+
+
+def _cursorable(code: str) -> bool:
+    """Whether a statement can be read through a server-side cursor: a lone
+    query that only reads.
+
+    A cursor closed part-way leaves its rows unread, which must never cut a
+    write short — so a CTE (which may front one) is left out — and it holds a
+    single statement only. A dollar quote could hide a semicolon, so one sends
+    the statement down the ordinary path too.
+
+    Args:
+        code: The statement with its comments blanked.
+    """
+    if first_word(code) not in _CURSOR_KEYWORDS:
+        return False
+    quote = None
+    for c in code.rstrip().rstrip(";"):
+        if quote is not None:
+            if c == quote:
+                quote = None
+        elif c in "'\"":
+            quote = c
+        elif c in "$;":
+            return False
+    return True
 
 
 def _set_property(query: str) -> str | None:

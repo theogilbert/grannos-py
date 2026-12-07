@@ -2,13 +2,19 @@
 
 import asyncio
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import psycopg
 import pytest
 from psycopg import sql
 
-from grannos.drivers.base import ConnectionLostError, DriverError, DriverSettings
+from grannos.drivers.base import (
+    ConnectionLostError,
+    DriverError,
+    DriverSettings,
+    read_all,
+)
 from grannos.drivers.postgres.copy import (
     CopyFromCommand,
     CopyToCommand,
@@ -35,11 +41,25 @@ def _make_driver(
     cur = MagicMock()
     cur.execute = AsyncMock(side_effect=execute_side_effect)
     cur.fetchall = AsyncMock(return_value=rows or [])
+    remaining = list(rows or [])
+
+    async def fetchmany(n: int) -> list:
+        out = remaining[:n]
+        del remaining[:n]
+        return out
+
+    cur.fetchmany = AsyncMock(side_effect=fetchmany)
+    cur.close = AsyncMock()
     cur.description = description
     cur.rowcount = rowcount
     conn = MagicMock(spec=psycopg.AsyncConnection)
     conn.cursor.return_value = cur
+    conn.info.transaction_status = psycopg.pq.TransactionStatus.IDLE
     return PostgresDriver({}, conn, DriverSettings()), cur
+
+
+async def read_all_of(driver: PostgresDriver, query: str, binds: list | None = None):
+    return await read_all(await driver.execute(query, binds))
 
 
 class _FakeAsyncCopy:
@@ -133,13 +153,117 @@ class TestExecuteParams:
         assert cur.execute.call_args[0][1] == [42]
 
 
+def _executed(cur: MagicMock) -> list[str]:
+    return [
+        q.as_string(None) if isinstance(q, sql.SQL) else q
+        for q in (c.args[0] for c in cur.execute.call_args_list)
+    ]
+
+
+def _conn(driver: PostgresDriver) -> MagicMock:
+    return cast(MagicMock, driver._conn)
+
+
+class TestExecutePaging:
+    def test_lone_select_is_read_through_a_server_side_cursor(self) -> None:
+        driver, cur = _make_driver(
+            description=[SimpleNamespace(name="n")], rows=[(1,), (2,), (3,)]
+        )
+        result = asyncio.run(driver.execute("-- note\nSELECT n FROM t;"))
+        assert isinstance(result, ReadResult)
+        assert result.source is not None
+        assert result.source.exclusive
+        assert (
+            _conn(driver)
+            .cursor.call_args_list[-1]
+            .kwargs["name"]
+            .startswith("grannos_")
+        )
+        assert _executed(cur)[0] == "BEGIN"
+        assert not _executed(cur)[1].rstrip().endswith(";")
+
+    def test_cursor_rows_are_read_a_page_at_a_time(self) -> None:
+        driver, _ = _make_driver(
+            description=[SimpleNamespace(name="n")], rows=[(1,), (2,), (3,)]
+        )
+
+        async def run() -> list:
+            result = await driver.execute("SELECT n FROM t")
+            assert isinstance(result, ReadResult)
+            assert result.source is not None
+            pages = [await result.source.fetch(2), await result.source.fetch(2)]
+            await result.source.close()
+            return pages
+
+        assert asyncio.run(run()) == [([[1], [2]], True), ([[3]], False)]
+
+    def test_closing_the_result_ends_its_transaction(self) -> None:
+        driver, cur = _make_driver(description=[SimpleNamespace(name="n")], rows=[])
+
+        async def run() -> None:
+            result = await driver.execute("SELECT n FROM t")
+            assert isinstance(result, ReadResult)
+            assert result.source is not None
+            _conn(driver).info.transaction_status = psycopg.pq.TransactionStatus.INTRANS
+            await result.source.close()
+
+        asyncio.run(run())
+        cur.close.assert_awaited_once()
+        assert _executed(cur)[-1] == "COMMIT"
+
+    def test_select_inside_the_users_transaction_is_not_a_cursor(self) -> None:
+        driver, cur = _make_driver(description=[SimpleNamespace(name="n")], rows=[])
+        _conn(driver).info.transaction_status = psycopg.pq.TransactionStatus.INTRANS
+        result = asyncio.run(driver.execute("SELECT n FROM t"))
+        assert isinstance(result, ReadResult)
+        assert result.source is not None
+        assert not result.source.exclusive
+        assert "BEGIN" not in _executed(cur)
+
+    def test_select_that_cannot_be_declared_runs_the_ordinary_way(self) -> None:
+        driver, cur = _make_driver(description=None, rowcount=1)
+        cur.execute.side_effect = [
+            None,
+            psycopg.errors.FeatureNotSupported("SELECT ... INTO is not allowed here"),
+            None,
+            None,
+        ]
+        _conn(driver).info.transaction_status = psycopg.pq.TransactionStatus.IDLE
+        result = asyncio.run(driver.execute("SELECT 1 INTO t2"))
+        assert isinstance(result, WriteResult)
+        assert _executed(cur)[-1] == "SELECT 1 INTO t2"
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "WITH d AS (DELETE FROM t RETURNING id) SELECT * FROM d",
+            "INSERT INTO t VALUES (1) RETURNING id",
+            "SELECT 1; SELECT 2",
+            "SELECT $$;$$",
+            "SHOW search_path",
+        ],
+    )
+    def test_other_statements_page_a_client_side_cursor(self, query: str) -> None:
+        driver, cur = _make_driver(description=[SimpleNamespace(name="n")], rows=[(1,)])
+        result = asyncio.run(driver.execute(query))
+        assert isinstance(result, ReadResult)
+        assert result.source is not None
+        assert not result.source.exclusive
+        assert "BEGIN" not in _executed(cur)
+
+    def test_semicolon_inside_a_string_still_uses_a_cursor(self) -> None:
+        driver, cur = _make_driver(description=[SimpleNamespace(name="n")], rows=[])
+        asyncio.run(driver.execute("SELECT ';' AS n"))
+        assert _executed(cur)[0] == "BEGIN"
+
+
 class TestExecuteResults:
     def test_returns_read_result_for_select(self) -> None:
         driver, _ = _make_driver(
             description=[SimpleNamespace(name="n"), SimpleNamespace(name="s")],
             rows=[(1, "hello")],
         )
-        result = asyncio.run(driver.execute("SELECT 1 AS n, 'hello' AS s"))
+        result = asyncio.run(read_all_of(driver, "SELECT 1 AS n, 'hello' AS s"))
         assert isinstance(result, ReadResult)
         assert result.columns == ["n", "s"]
         assert result.rows == [[1, "hello"]]
@@ -161,7 +285,7 @@ class TestExecuteResults:
             description=[SimpleNamespace(name="id"), SimpleNamespace(name="data")],
             rows=[(1, b"\x00\x01")],
         )
-        result = asyncio.run(driver.execute("SELECT id, data FROM t"))
+        result = asyncio.run(read_all_of(driver, "SELECT id, data FROM t"))
         assert isinstance(result, ReadResult)
         [[_, lob]] = result.rows
         assert isinstance(lob, LobPlaceholder)

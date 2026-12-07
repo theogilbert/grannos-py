@@ -19,7 +19,7 @@ from collections.abc import AsyncGenerator
 
 import pytest
 
-from grannos.drivers.base import DriverSettings
+from grannos.drivers.base import DriverError, DriverSettings, read_all
 from grannos.drivers.postgres.driver import PostgresDriver
 from grannos.protocol import (
     EntityDescription,
@@ -93,7 +93,7 @@ class TestReconnect:
     ) -> None:
         await driver._conn.close()
         await driver.reconnect()
-        result = await driver.execute("SELECT 1", [])
+        result = await read_all(await driver.execute("SELECT 1", []))
         assert isinstance(result, ReadResult)
 
 
@@ -102,25 +102,32 @@ class TestCancel:
         # No run_blocking here: psycopg's async connection itself sends the
         # server a cancel when the awaiting task is cancelled, then drains the
         # connection so it is idle again before the CancelledError surfaces.
-        task = asyncio.create_task(driver.execute("SELECT pg_sleep(30)", []))
+        async def run() -> object:
+            return await read_all(await driver.execute("SELECT pg_sleep(30)", []))
+
+        task = asyncio.create_task(run())
         await asyncio.sleep(1)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, timeout=5)
-        result = await asyncio.wait_for(driver.execute("SELECT 1 AS n", []), timeout=5)
+        result = await asyncio.wait_for(
+            read_all(await driver.execute("SELECT 1 AS n", [])), timeout=5
+        )
         assert isinstance(result, ReadResult)
         assert result.rows == [[1]]
 
 
 class TestExecute:
     async def test_should_return_columns_and_rows(self, driver: PostgresDriver) -> None:
-        result = await driver.execute("SELECT 1 AS n, 'hello' AS s", [])
+        result = await read_all(await driver.execute("SELECT 1 AS n, 'hello' AS s", []))
         assert isinstance(result, ReadResult)
         assert result.columns == ["n", "s"]
         assert result.rows == [[1, "hello"]]
 
     async def test_should_accept_comments(self, driver: PostgresDriver) -> None:
-        result = await driver.execute("-- one\nSELECT 1 /* the */ AS n -- n", [])
+        result = await read_all(
+            await driver.execute("-- one\nSELECT 1 /* the */ AS n -- n", [])
+        )
         assert isinstance(result, ReadResult)
         assert result.rows == [[1]]
 
@@ -134,14 +141,14 @@ class TestExecute:
     async def test_should_support_positional_params(
         self, driver: PostgresDriver
     ) -> None:
-        result = await driver.execute("SELECT %s AS val", [42])
+        result = await read_all(await driver.execute("SELECT %s AS val", [42]))
         assert isinstance(result, ReadResult)
         assert result.rows == [[42]]
 
     async def test_should_not_choke_on_literal_percent_without_binds(
         self, driver: PostgresDriver
     ) -> None:
-        result = await driver.execute("SELECT 'a%b' AS val", [])
+        result = await read_all(await driver.execute("SELECT 'a%b' AS val", []))
         assert isinstance(result, ReadResult)
         assert result.rows == [["a%b"]]
 
@@ -151,8 +158,10 @@ class TestExecute:
         await driver.execute(
             f'CREATE TABLE "{schema}"."{table}" (id integer, val text)', []
         )
-        result = await driver.execute(
-            f'INSERT INTO "{schema}"."{table}" VALUES (%s, %s)', [1, "hello"]
+        result = await read_all(
+            await driver.execute(
+                f'INSERT INTO "{schema}"."{table}" VALUES (%s, %s)', [1, "hello"]
+            )
         )
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 1
@@ -163,7 +172,9 @@ class TestExecute:
         await driver.execute(f'CREATE TABLE "{schema}"."{table}" (id integer)', [])
         await driver.execute(f'INSERT INTO "{schema}"."{table}" VALUES (%s)', [1])
         await driver.execute(f'INSERT INTO "{schema}"."{table}" VALUES (%s)', [2])
-        result = await driver.execute(f'DELETE FROM "{schema}"."{table}"', [])
+        result = await read_all(
+            await driver.execute(f'DELETE FROM "{schema}"."{table}"', [])
+        )
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 2
 
@@ -176,7 +187,9 @@ class TestExecute:
         await driver.execute(
             f'INSERT INTO "{schema}"."{table}" VALUES (%s, %s)', [1, "hello"]
         )
-        result = await driver.execute(f'SELECT id, val FROM "{schema}"."{table}"', [])
+        result = await read_all(
+            await driver.execute(f'SELECT id, val FROM "{schema}"."{table}"', [])
+        )
         assert isinstance(result, ReadResult)
         assert result.columns == ["id", "val"]
         assert result.rows == [[1, "hello"]]
@@ -864,3 +877,102 @@ class TestExploreSymbols:
         assert not [
             s for s in symbols if s.path[0] in ("pg_catalog", "information_schema")
         ]
+
+
+class TestPaging:
+    async def test_select_rows_are_read_a_page_at_a_time(
+        self, driver: PostgresDriver
+    ) -> None:
+        result = await driver.execute("SELECT generate_series(1, 5) AS n", [])
+        assert isinstance(result, ReadResult)
+        assert result.source is not None
+        assert await result.source.fetch(2) == ([[1], [2]], True)
+        assert await result.source.fetch(2) == ([[3], [4]], True)
+        await result.source.close()
+        # Closing part-way ends the cursor's transaction and frees the connection.
+        after = await read_all(await driver.execute("SELECT 42 AS n", []))
+        assert isinstance(after, ReadResult)
+        assert after.rows == [[42]]
+
+    async def test_empty_select_is_a_read_with_columns(
+        self, driver: PostgresDriver
+    ) -> None:
+        result = await read_all(await driver.execute("SELECT 1 AS n WHERE false", []))
+        assert isinstance(result, ReadResult)
+        assert result.columns == ["n"]
+        assert result.rows == []
+
+    async def test_select_with_binds_is_read_through_a_cursor(
+        self, driver: PostgresDriver
+    ) -> None:
+        result = await read_all(await driver.execute("SELECT %s::int AS n", [7]))
+        assert isinstance(result, ReadResult)
+        assert result.rows == [[7]]
+
+    async def test_returning_rows_left_unread_are_still_written(
+        self, driver: PostgresDriver, schema: str, table: str
+    ) -> None:
+        await driver.execute(f'CREATE TABLE "{schema}"."{table}" (id int)', [])
+        result = await driver.execute(
+            f'INSERT INTO "{schema}"."{table}" VALUES (1), (2), (3) RETURNING id', []
+        )
+        assert isinstance(result, ReadResult)
+        assert result.source is not None
+        await result.source.fetch(1)
+        await result.source.close()
+        count = await read_all(
+            await driver.execute(f'SELECT count(*) FROM "{schema}"."{table}"', [])
+        )
+        assert isinstance(count, ReadResult)
+        assert count.rows == [[3]]
+
+    async def test_multiple_statements_still_run(self, driver: PostgresDriver) -> None:
+        result = await read_all(await driver.execute("SELECT 1 AS n; SELECT 2", []))
+        assert isinstance(result, ReadResult)
+        assert result.rows == [[1]]
+
+    async def test_select_into_still_creates_its_table(
+        self, driver: PostgresDriver, schema: str
+    ) -> None:
+        result = await driver.execute(f'SELECT 1 AS n INTO "{schema}".copied', [])
+        assert isinstance(result, WriteResult)
+        count = await read_all(
+            await driver.execute(f'SELECT count(*) FROM "{schema}".copied', [])
+        )
+        assert isinstance(count, ReadResult)
+        assert count.rows == [[1]]
+
+    async def test_select_inside_the_users_transaction_keeps_it_open(
+        self, driver: PostgresDriver, schema: str
+    ) -> None:
+        await driver.execute("BEGIN", [])
+        await driver.execute(f'CREATE TABLE "{schema}".tx (id int)', [])
+        result = await read_all(
+            await driver.execute(f'SELECT count(*) FROM "{schema}".tx', [])
+        )
+        assert isinstance(result, ReadResult)
+        assert result.rows == [[0]]
+        await driver.execute("ROLLBACK", [])
+        tables = await read_all(
+            await driver.execute(
+                "SELECT count(*) FROM pg_tables WHERE schemaname = %s AND tablename = 'tx'",
+                [schema],
+            )
+        )
+        assert isinstance(tables, ReadResult)
+        assert tables.rows == [[0]]
+
+    async def test_runtime_error_in_a_page_rolls_back_the_cursor(
+        self, driver: PostgresDriver
+    ) -> None:
+        result = await driver.execute(
+            "SELECT 1 / (3 - n) FROM generate_series(1, 5) AS n", []
+        )
+        assert isinstance(result, ReadResult)
+        assert result.source is not None
+        with pytest.raises(DriverError, match="division by zero"):
+            await result.source.fetch(10)
+        await result.source.close()
+        after = await read_all(await driver.execute("SELECT 42 AS n", []))
+        assert isinstance(after, ReadResult)
+        assert after.rows == [[42]]
