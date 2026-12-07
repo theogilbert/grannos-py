@@ -27,6 +27,7 @@ from ...protocol import (
 )
 from ..base import (
     BaseDriver,
+    CallRowSource,
     check_cancelled,
     DriverError,
     DriverSettings,
@@ -35,6 +36,7 @@ from ..base import (
     group_references_by_column,
     group_references_by_ref_column,
     open_blocking,
+    read_all,
     run_blocking,
 )
 from .meta import DuckDBMeta
@@ -136,10 +138,18 @@ class DuckDBDriver(DuckDBMeta, BaseDriver):
             row = cur.fetchone() if desc is not None else None
             return WriteResult(rows_affected=int(row[0]) if row else 0)
         columns = [d[0] for d in desc]
-        rows: list[list[Any]] = [
-            [_render_lob(self._register_lob, v) for v in r] for r in cur.fetchall()
+        # The pending result lives on the connection, and the next statement
+        # run on it replaces it: exclusive, so the dispatcher closes it first.
+        source = CallRowSource(
+            columns, lambda n: self._run(self._fetch_sync, cur, n), exclusive=True
+        )
+        return ReadResult(columns=columns, rows=[], rows_total=None, source=source)
+
+    def _fetch_sync(self, cur: duckdb.DuckDBPyConnection, n: int) -> list[list[Any]]:
+        check_cancelled()
+        return [
+            [_render_lob(self._register_lob, v) for v in r] for r in cur.fetchmany(n)
         ]
-        return ReadResult(columns=columns, rows=rows, rows_total=len(rows))
 
     async def explore_list(self, path: list[str]) -> list[ExploreItem]:
         """List child nodes at the given path in the DuckDB object tree.
@@ -288,8 +298,10 @@ class DuckDBDriver(DuckDBMeta, BaseDriver):
     async def explore_preview(self, path: list[str]) -> ReadResult | None:
         match path:
             case [schema, table]:
-                result = await self.execute(
-                    f'SELECT * FROM "{schema}"."{table}" LIMIT 10', []
+                result = await read_all(
+                    await self.execute(
+                        f'SELECT * FROM "{schema}"."{table}" LIMIT 10', []
+                    )
                 )
                 return result if isinstance(result, ReadResult) else None
             case _:

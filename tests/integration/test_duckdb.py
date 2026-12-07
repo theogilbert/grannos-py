@@ -4,6 +4,8 @@ from collections.abc import AsyncGenerator
 
 import pytest
 
+from grannos.drivers.base import read_all
+
 from grannos.drivers.base import DriverSettings
 from grannos.drivers.duckdb.driver import DuckDBDriver
 from grannos.protocol import (
@@ -27,7 +29,7 @@ async def driver() -> AsyncGenerator[DuckDBDriver, None]:
 
 class TestExecute:
     async def test_should_return_columns_and_rows(self, driver: DuckDBDriver) -> None:
-        result = await driver.execute("SELECT 1 AS n, 'a' AS s", [])
+        result = await read_all(await driver.execute("SELECT 1 AS n, 'a' AS s", []))
         assert isinstance(result, ReadResult)
         assert result.columns == ["n", "s"]
         assert result.rows == [[1, "a"]]
@@ -36,7 +38,9 @@ class TestExecute:
         self, driver: DuckDBDriver
     ) -> None:
         await driver.execute("CREATE TABLE t (id INTEGER, val TEXT)", [])
-        result = await driver.execute("INSERT INTO t VALUES (?, ?)", [1, "hello"])
+        result = await read_all(
+            await driver.execute("INSERT INTO t VALUES (?, ?)", [1, "hello"])
+        )
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 1
 
@@ -46,7 +50,7 @@ class TestExecute:
         await driver.execute("CREATE TABLE t (id INTEGER, val TEXT)", [])
         await driver.execute("INSERT INTO t VALUES (1, 'a')", [])
         await driver.execute("INSERT INTO t VALUES (2, 'b')", [])
-        result = await driver.execute("UPDATE t SET val = 'x'", [])
+        result = await read_all(await driver.execute("UPDATE t SET val = 'x'", []))
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 2
 
@@ -56,7 +60,7 @@ class TestExecute:
         await driver.execute("CREATE TABLE t (id INTEGER)", [])
         await driver.execute("INSERT INTO t VALUES (1)", [])
         await driver.execute("INSERT INTO t VALUES (2)", [])
-        result = await driver.execute("DELETE FROM t WHERE id = 1", [])
+        result = await read_all(await driver.execute("DELETE FROM t WHERE id = 1", []))
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 1
 
@@ -65,14 +69,16 @@ class TestExecute:
     ) -> None:
         await driver.execute("CREATE TABLE t (id INTEGER, val TEXT)", [])
         await driver.execute("INSERT INTO t VALUES (?, ?)", [1, "hello"])
-        result = await driver.execute("SELECT * FROM t", [])
+        result = await read_all(await driver.execute("SELECT * FROM t", []))
         assert isinstance(result, ReadResult)
         assert result.columns == ["id", "val"]
         assert result.rows == [[1, "hello"]]
 
     async def test_should_query_parquet_via_sql(self, driver: DuckDBDriver) -> None:
-        result = await driver.execute(
-            "SELECT 42 AS answer FROM (SELECT 1) t WHERE 1 = 1", []
+        result = await read_all(
+            await driver.execute(
+                "SELECT 42 AS answer FROM (SELECT 1) t WHERE 1 = 1", []
+            )
         )
         assert isinstance(result, ReadResult)
         assert result.columns == ["answer"]
@@ -551,7 +557,7 @@ class TestCancel:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, timeout=5)
-        result = await driver.execute("SELECT 1", [])
+        result = await read_all(await driver.execute("SELECT 1", []))
         assert isinstance(result, ReadResult)
         assert result.rows == [[1]]
 
@@ -571,3 +577,24 @@ class TestExploreSymbols:
             ("app.users.name", NodeType.COLUMN, ["app", "users", "columns", "name"]),
             ("main.names.name", NodeType.COLUMN, ["main", "names", "columns", "name"]),
         ]
+
+
+class TestPaging:
+    async def test_select_rows_are_read_a_page_at_a_time(
+        self, driver: DuckDBDriver
+    ) -> None:
+        result = await driver.execute("SELECT i FROM range(1, 6) t(i) ORDER BY i", [])
+        assert isinstance(result, ReadResult)
+        assert result.source is not None
+        assert result.source.exclusive
+        assert await result.source.fetch(2) == ([[1], [2]], True)
+        assert await result.source.fetch(2) == ([[3], [4]], True)
+        assert await result.source.fetch(2) == ([[5]], False)
+        await result.source.close()
+
+    async def test_preview_reads_the_whole_sample(self, driver: DuckDBDriver) -> None:
+        await driver.execute("CREATE TABLE t (id INTEGER)", [])
+        await driver.execute("INSERT INTO t VALUES (1), (2)", [])
+        result = await driver.explore_preview(["main", "t"])
+        assert result is not None
+        assert result.rows == [[1], [2]]
