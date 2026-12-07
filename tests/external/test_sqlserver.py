@@ -25,6 +25,7 @@ from grannos.protocol import (
     EntityDescription,
     FieldDescription,
     IndexDescription,
+    NodeType,
     ReadResult,
     TableReference,
     WriteResult,
@@ -754,3 +755,28 @@ class TestExploreDescribeField:
             await driver.explore_describe(["dbo", table, "columns", "no_such_col"])
             is None
         )
+
+
+class TestExploreSymbols:
+    async def test_lists_a_table_and_a_view_before_their_columns(
+        self, driver: SQLServerDriver, table: str
+    ) -> None:
+        view = f"v_{table}"
+        await driver.execute(
+            f"CREATE TABLE dbo.{table} (id INT, name NVARCHAR(10))", []
+        )
+        await driver.execute(
+            f"CREATE VIEW dbo.{view} AS SELECT name FROM dbo.{table}", []
+        )
+        try:
+            symbols = await driver.explore_symbols()
+        finally:
+            await driver.execute(f"DROP VIEW dbo.{view}", [])
+        mine = [(s.name, s.type, s.path) for s in symbols if table in s.path[1]]
+        assert mine == [
+            (f"dbo.{table}", NodeType.TABLE, ["dbo", table]),
+            (f"dbo.{view}", NodeType.VIEW, ["dbo", view]),
+            (f"dbo.{table}.id", NodeType.COLUMN, ["dbo", table, "columns", "id"]),
+            (f"dbo.{table}.name", NodeType.COLUMN, ["dbo", table, "columns", "name"]),
+            (f"dbo.{view}.name", NodeType.COLUMN, ["dbo", view, "columns", "name"]),
+        ]

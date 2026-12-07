@@ -14,10 +14,12 @@ import mssql_python
 
 from ...log import log_query
 from ...explore_find import lowered_in, prefer_exact, scope_names
+from ...explore_symbols import make_symbol
 from ...protocol import (
     DescribeResult,
     EntityDescription,
     ExploreItem,
+    ExploreSymbol,
     FieldDescription,
     IndexDescription,
     IndexKeyField,
@@ -310,6 +312,43 @@ class SQLServerDriver(SQLServerMeta, BaseDriver):
         )
         rows = cur.fetchall()  # ty: ignore[missing-argument]
         return prefer_exact([[sc, t, "columns", c] for sc, t, c in rows], name)
+
+    async def explore_symbols(self) -> list[ExploreSymbol]:
+        """List every table and view, then every column, in two catalog
+        queries over the schemas the root listing shows."""
+        try:
+            return await self._run(self._symbols_sync)
+        except Exception as exc:
+            _maybe_raise_connection_lost(exc)
+            raise DriverError(str(exc)) from exc
+
+    def _symbols_sync(self) -> list[ExploreSymbol]:
+        cur = self._conn.cursor()
+        where = f" WHERE TABLE_SCHEMA NOT IN ({_SYSTEM_SCHEMAS})"
+        _exec(
+            cur,
+            "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES"
+            f"{where} ORDER BY TABLE_SCHEMA, TABLE_NAME",
+        )
+        entities = cur.fetchall()  # ty: ignore[missing-argument]
+        _exec(
+            cur,
+            "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME"
+            f" FROM INFORMATION_SCHEMA.COLUMNS{where}"
+            " ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION",
+        )
+        columns = cur.fetchall()  # ty: ignore[missing-argument]
+        return [
+            make_symbol(
+                self.FIND_PATHS,
+                NodeType.VIEW if kind == "VIEW" else NodeType.TABLE,
+                [sc, t],
+            )
+            for sc, t, kind in entities
+        ] + [
+            make_symbol(self.FIND_PATHS, NodeType.COLUMN, [sc, t, "columns", c])
+            for sc, t, c in columns
+        ]
 
     async def explore_preview(self, path: list[str]) -> ReadResult | None:
         match path:
