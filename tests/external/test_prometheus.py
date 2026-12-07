@@ -11,6 +11,7 @@ is unreachable.
 """
 
 import os
+import pathlib
 import re
 from collections.abc import AsyncGenerator
 
@@ -18,7 +19,9 @@ import pytest
 
 from grannos.drivers.base import DriverError, DriverSettings
 from grannos.drivers.prometheus.driver import PrometheusDriver
+from grannos.explore_cache import CachingDriver, ConnectionCache
 from grannos.protocol import (
+    NodeType,
     EntityDescription,
     FieldDescription,
     GenericRecordDescription,
@@ -238,3 +241,17 @@ class TestExploreDescribe:
     ) -> None:
         result = await driver.explore_describe(["jobs", "does-not-exist"])
         assert result is None
+
+
+class TestExploreSymbols:
+    async def test_walks_metrics_then_jobs(
+        self, driver: PrometheusDriver, tmp_path: pathlib.Path
+    ) -> None:
+        caching = CachingDriver(driver, ConnectionCache({}, tmp_path / "c.json"))
+        result = await caching.symbol_index()
+        by_name = {s.name: s for s in result.symbols}
+        assert by_name["up"].type == NodeType.METRIC
+        assert by_name["up"].path == ["metrics", "up"]
+        assert {s.type for s in result.symbols} == {NodeType.METRIC, NodeType.JOB}
+        kinds = [s.type for s in result.symbols]
+        assert kinds.index(NodeType.JOB) > kinds.index(NodeType.METRIC)

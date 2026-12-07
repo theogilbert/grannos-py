@@ -11,6 +11,7 @@ server is unreachable.
 
 import json
 import os
+import pathlib
 from collections.abc import AsyncGenerator
 from typing import Any
 
@@ -18,7 +19,8 @@ import pytest
 
 from grannos.drivers.base import DriverSettings
 from grannos.drivers.mongodb.driver import MongoDriver
-from grannos.protocol import ExploreItem, ReadResult, WriteResult
+from grannos.explore_cache import CachingDriver, ConnectionCache
+from grannos.protocol import ExploreItem, NodeType, ReadResult, WriteResult
 
 pytestmark = pytest.mark.external
 
@@ -546,3 +548,16 @@ class TestExploreDescribe:
         assert await driver.explore_describe([]) is None
         assert await driver.explore_describe([db]) is None
         assert await driver.explore_describe([db, "users"]) is None
+
+
+class TestExploreSymbols:
+    async def test_walks_collections_without_their_fields(
+        self, driver: MongoDriver, tmp_path: pathlib.Path
+    ) -> None:
+        await driver._client[_TEST_DB]["users"].insert_one({"name": "Alice"})
+        caching = CachingDriver(driver, ConnectionCache({}, tmp_path / "c.json"))
+        result = await caching.symbol_index()
+        mine = [
+            (s.name, s.type, s.path) for s in result.symbols if s.path[0] == _TEST_DB
+        ]
+        assert mine == [(f"{_TEST_DB}.users", NodeType.COLLECTION, [_TEST_DB, "users"])]

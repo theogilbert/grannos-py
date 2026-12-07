@@ -12,13 +12,16 @@ server is unreachable.
 """
 
 import os
+import pathlib
 from collections.abc import AsyncGenerator
 
 import pytest
 
 from grannos.drivers.base import DriverSettings
 from grannos.drivers.neo4j.driver import Neo4jDriver
+from grannos.explore_cache import CachingDriver, ConnectionCache
 from grannos.protocol import (
+    NodeType,
     Connection,
     EntityDescription,
     ExploreItem,
@@ -397,3 +400,25 @@ class TestExploreDescribeIndex:
 
     async def test_unknown_index_returns_none(self, driver: Neo4jDriver) -> None:
         assert await driver.explore_describe(["indexes", "no_such_idx"]) is None
+
+
+class TestExploreSymbols:
+    async def test_walks_labels_and_relationship_types_then_their_properties(
+        self, driver: Neo4jDriver, tmp_path: pathlib.Path
+    ) -> None:
+        await driver.execute(
+            "CREATE (:Person {name: 'a'})-[:ACTED_IN {roles: ['x']}]->(:Movie {title: 't'})",
+            [],
+        )
+        caching = CachingDriver(driver, ConnectionCache({}, tmp_path / "c.json"))
+        result = await caching.symbol_index()
+        assert not result.truncated
+        found = [(s.name, s.type) for s in result.symbols]
+        assert found == [
+            ("Movie", NodeType.LABEL),
+            ("Person", NodeType.LABEL),
+            ("ACTED_IN", NodeType.RELATIONSHIP_TYPE),
+            ("Movie.title", NodeType.PROPERTY),
+            ("Person.name", NodeType.PROPERTY),
+            ("ACTED_IN.roles", NodeType.PROPERTY),
+        ]
