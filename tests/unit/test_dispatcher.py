@@ -24,6 +24,8 @@ from grannos.protocol import (
     ExploreDescribeResult,
     ExploreDiagramResult,
     ExploreFindResult,
+    ExploreSymbol,
+    ExploreSymbolsResult,
     ExploreItem,
     ExploreListResult,
     FieldDescription,
@@ -233,19 +235,13 @@ class TestCapabilities:
             pytest.skip("elasticsearch driver not installed")
         assert drivers_by_name["elasticsearch"].supports_histogram is True
 
-    async def test_sqlite_search_types_are_tables(self, dispatcher: Dispatcher) -> None:
-        result = await dispatcher.dispatch(Method.CAPABILITIES, {}, noop_progress)
-        assert isinstance(result, CapabilitiesResult)
-        sqlite = next(t for t in result.drivers if t.driver == "sqlite")
-        assert sqlite.search_types == [NodeType.TABLE]
-
     @pytest.mark.parametrize("entry", _REGISTRY, ids=lambda e: e.module)
-    def test_search_types_are_findable(self, entry: RegisteredDriver) -> None:
+    def test_symbol_types_are_findable(self, entry: RegisteredDriver) -> None:
         try:
             driver_cls = get_driver(entry.module)
         except ValueError:
             pytest.skip(f"{entry.module} driver not installed")
-        assert set(driver_cls.SEARCH_TYPES) <= set(driver_cls.FIND_PATHS)
+        assert set(driver_cls.SYMBOL_TYPES) <= set(driver_cls.FIND_PATHS)
 
 
 class TestDriverHelp:
@@ -833,6 +829,30 @@ class TestExploreFind:
             noop_progress,
         )
         assert result == ExploreFindResult(paths=[["users"]])
+        driver.reconnect.assert_awaited_once()
+
+
+class TestExploreSymbols:
+    async def test_should_return_the_symbols_the_driver_lists(
+        self, connected: tuple[Dispatcher, str, AsyncMock]
+    ) -> None:
+        disp, conn_id, driver = connected
+        symbols = [ExploreSymbol(path=["users"], name="users", type=NodeType.TABLE)]
+        driver.explore_symbols.return_value = symbols
+        result = await disp.dispatch(
+            Method.EXPLORE_SYMBOLS, {"connection_id": conn_id}, noop_progress
+        )
+        assert result == ExploreSymbolsResult(symbols=symbols)
+
+    async def test_should_reconnect_and_retry_when_connection_lost(
+        self, connected: tuple[Dispatcher, str, AsyncMock]
+    ) -> None:
+        disp, conn_id, driver = connected
+        driver.explore_symbols.side_effect = [ConnectionLostError(), []]
+        result = await disp.dispatch(
+            Method.EXPLORE_SYMBOLS, {"connection_id": conn_id}, noop_progress
+        )
+        assert result == ExploreSymbolsResult(symbols=[])
         driver.reconnect.assert_awaited_once()
 
 

@@ -101,6 +101,8 @@ class SQLServerDriver(SQLServerMeta, BaseDriver):
         NodeType.INDEX: [["*", "*", "indices", "*"]],
     }
 
+    SYMBOL_TYPES = [NodeType.TABLE]
+
     def __init__(
         self,
         params: dict[str, Any],
@@ -289,7 +291,9 @@ class SQLServerDriver(SQLServerMeta, BaseDriver):
             _maybe_raise_connection_lost(exc)
             raise DriverError(str(exc)) from exc
 
-    def _find_columns_sync(self, name: str, scopes: list[SearchScope]) -> list[list[str]]:
+    def _find_columns_sync(
+        self, name: str, scopes: list[SearchScope]
+    ) -> list[list[str]]:
         schemas = scope_names(scopes, NodeType.SCHEMA)
         tables = scope_names(scopes, NodeType.TABLE, NodeType.VIEW)
         cur = self._conn.cursor()

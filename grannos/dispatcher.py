@@ -31,6 +31,7 @@ from .protocol import (
     ExploreFindResult,
     ExploreListResult,
     ExplorePreviewResult,
+    ExploreSymbolsResult,
     Method,
     MethodResult,
     OkResult,
@@ -217,6 +218,7 @@ class Dispatcher:
             Method.EXECUTE_HISTOGRAM: self._handle_execute_histogram,
             Method.EXPLORE_LIST: self._handle_explore_list,
             Method.EXPLORE_FIND: self._handle_explore_find,
+            Method.EXPLORE_SYMBOLS: self._handle_explore_symbols,
             Method.EXPLORE_DESCRIBE: self._handle_explore_describe,
             Method.EXPLORE_PREVIEW: self._handle_explore_preview,
             Method.EXPLORE_DIAGRAM: self._handle_explore_diagram,
@@ -354,6 +356,16 @@ class Dispatcher:
             send_progress,
         )
         return ExploreFindResult(paths=paths)
+
+    async def _handle_explore_symbols(
+        self,
+        conn: Connection,
+        _params: dict[str, Any],
+        send_progress: ProgressCallback,
+    ) -> ExploreSymbolsResult:
+        return await self._reconnect_and_retry(
+            conn, conn.driver.symbol_index, send_progress
+        )
 
     async def _handle_explore_describe(
         self,

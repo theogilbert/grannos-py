@@ -59,6 +59,8 @@ class SQLiteDriver(SQLiteMeta, BaseDriver):
         NodeType.INDEX: [["*", "indices", "*"]],
     }
 
+    SYMBOL_TYPES = [NodeType.TABLE]
+
     def __init__(
         self, params: dict[str, Any], conn: sqlite3.Connection, settings: DriverSettings
     ) -> None:
@@ -201,7 +203,9 @@ class SQLiteDriver(SQLiteMeta, BaseDriver):
             raise FindNotSupported
         return await self._run(self._find_columns_sync, name, scopes)
 
-    def _find_columns_sync(self, name: str, scopes: list[SearchScope]) -> list[list[str]]:
+    def _find_columns_sync(
+        self, name: str, scopes: list[SearchScope]
+    ) -> list[list[str]]:
         tables = scope_names(scopes, NodeType.TABLE, NodeType.VIEW)
         rows = self._sql(
             "SELECT m.name, p.name FROM sqlite_master m"

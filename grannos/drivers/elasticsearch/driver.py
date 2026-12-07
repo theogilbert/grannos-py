@@ -82,6 +82,8 @@ class ElasticsearchDriver(ElasticsearchMeta, BaseDriver):
         NodeType.ALIAS: [[_ALIASES, "*"]],
     }
 
+    SYMBOL_TYPES = [NodeType.INDEX, NodeType.ALIAS]
+
     # 2: aliases and indices moved under top-level groups.
     TREE_VERSION = 2
 

@@ -67,6 +67,8 @@ class PrometheusDriver(PrometheusMeta, BaseDriver):
         NodeType.JOB: [["jobs", "*"]],
     }
 
+    SYMBOL_TYPES = [NodeType.METRIC, NodeType.JOB]
+
     def __init__(
         self,
         params: dict[str, Any],

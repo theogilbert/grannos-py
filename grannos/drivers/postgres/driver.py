@@ -83,6 +83,8 @@ class PostgresDriver(PostgresMeta, BaseDriver):
         NodeType.INDEX: [["*", "*", "indexes", "*"]],
     }
 
+    SYMBOL_TYPES = [NodeType.TABLE]
+
     def __init__(
         self,
         params: dict[str, Any],

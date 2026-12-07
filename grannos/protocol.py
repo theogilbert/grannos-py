@@ -43,6 +43,7 @@ class Method(StrEnum):
     CANCEL = "cancel"
     EXPLORE_LIST = "explore.list"
     EXPLORE_FIND = "explore.find"
+    EXPLORE_SYMBOLS = "explore.symbols"
     EXPLORE_DESCRIBE = "explore.describe"
     EXPLORE_PREVIEW = "explore.preview"
     EXPLORE_DIAGRAM = "explore.diagram"
@@ -703,11 +704,6 @@ class Driver:
     """Whether this driver answers ``execute.histogram`` — a count of matching
     documents per time bucket for a query. Clients should offer a histogram
     view only for drivers that do."""
-    search_types: list[NodeType] = field(default_factory=list)
-    """Node types a search by name alone looks for — each an ``explore.find``
-    ``type`` this driver resolves, covering its entities (tables, collections,
-    metrics, …) but not their fields. Empty when the driver has nothing to
-    search."""
 
 
 # --- Method results -------------------------------------------------------
@@ -825,6 +821,33 @@ class ExploreFindResult:
 
 
 @dataclass
+class ExploreSymbol:
+    """One searchable node, as listed by ``explore.symbols``."""
+
+    path: list[str]
+    """Describe-path of the node, to reveal or describe it."""
+    name: str
+    """Dotted name built from *path* without its group segments, e.g.
+    ``public.users.email`` for ``["public", "users", "columns", "email"]`` —
+    what a client shows and matches a typed name against."""
+    type: NodeType
+    """Kind of node."""
+
+
+@dataclass
+class ExploreSymbolsResult:
+    """Result of ``explore.symbols``."""
+
+    symbols: list[ExploreSymbol]
+    """Every searchable node of the connection: its entities (tables,
+    collections, metrics, …) first, then their fields where the driver can
+    list them cheaply."""
+    truncated: bool = False
+    """Whether the list was cut short for size, leaving symbols out — fields
+    first."""
+
+
+@dataclass
 class ExploreDescribeResult:
     """Result of ``explore.describe``."""
 
@@ -869,6 +892,7 @@ MethodResult = (
     | ExecuteHistogramResult
     | ExploreListResult
     | ExploreFindResult
+    | ExploreSymbolsResult
     | ExploreDescribeResult
     | ExplorePreviewResult
     | ExploreDiagramResult

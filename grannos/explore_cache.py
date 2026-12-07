@@ -16,12 +16,15 @@ from .drivers.base import (
     WriteResult,
 )
 from .explore_find import walk_find
+from .explore_symbols import cap_symbols, walk_symbols
 from .protocol import (
     Connection,
     DescribeResult,
     DownloadResult,
     EntityDescription,
     ExploreItem,
+    ExploreSymbol,
+    ExploreSymbolsResult,
     FieldDescription,
     GenericRecordDescription,
     IndexDescription,
@@ -130,6 +133,32 @@ class CachingDriver(BaseDriver):
         self._cache.set_find(node_type, name, scopes, paths)
         return paths
 
+    async def symbol_index(self) -> ExploreSymbolsResult:
+        """List the connection's searchable nodes, preferring the cached index.
+
+        On a miss, the wrapped driver lists them itself where it can, else
+        :func:`~grannos.explore_symbols.walk_symbols` lists its
+        ``SYMBOL_TYPES`` through its live ``explore_list`` — like a find, the
+        walk neither reads nor fills the list cache. The index is cut to size,
+        then cached and persisted; any :meth:`reset_cache` drops it.
+        """
+        cached = self._cache.get_symbols()
+        if cached is not None:
+            logger.debug("explore.symbols cache hit")
+            return cached
+        symbols = await self._inner.explore_symbols()
+        walk_truncated = False
+        if symbols is None:
+            symbols, walk_truncated = await walk_symbols(
+                self._inner.explore_list,
+                self._inner.FIND_PATHS,
+                self._inner.SYMBOL_TYPES,
+            )
+        symbols, cut = cap_symbols(symbols)
+        result = ExploreSymbolsResult(symbols=symbols, truncated=walk_truncated or cut)
+        self._cache.set_symbols(result)
+        return result
+
     async def explore_preview(self, path: list[str]) -> ReadResult | None:
         return await self._inner.explore_preview(path)
 
@@ -231,6 +260,9 @@ class ConnectionCache:
         """In-memory cache mapping a :func:`find_key` to the paths it resolved to.
         Keyed by search rather than by path, so unlike the other two it cannot be
         evicted per-prefix — :meth:`reset` clears it whole."""
+        self._symbols: ExploreSymbolsResult | None = None
+        """The connection's symbol index, once listed. Spans the whole tree, so
+        like the find cache :meth:`reset` clears it whatever the path."""
         self._load()
 
     def reset(self, path: list[str]) -> None:
@@ -259,6 +291,7 @@ class ConnectionCache:
             self._list.pop(prefix[:i], None)
             self._describe.pop(prefix[:i], None)
         self._find.clear()
+        self._symbols = None
         if self._list or self._describe:
             self._persist()
         else:
@@ -304,6 +337,15 @@ class ConnectionCache:
     ) -> None:
         """Store the paths an explore.find search resolved to and persist to disk."""
         self._find[find_key(node_type, name, scopes)] = paths
+        self._persist()
+
+    def get_symbols(self) -> ExploreSymbolsResult | None:
+        """Return the cached symbol index, or None when not listed yet."""
+        return self._symbols
+
+    def set_symbols(self, result: ExploreSymbolsResult) -> None:
+        """Store the connection's symbol index and persist to disk."""
+        self._symbols = result
         self._persist()
 
     def has_describe(self, path: list[str]) -> bool:
@@ -375,11 +417,17 @@ class ConnectionCache:
                     self._describe[key] = _deserialize_entity(desc)
             for key_str, paths in data.get("find", {}).items():
                 self._find[key_str] = [list(p) for p in paths]
+            if (symbols := data.get("symbols")) is not None:
+                self._symbols = ExploreSymbolsResult(
+                    symbols=[ExploreSymbol(**sym) for sym in symbols["symbols"]],
+                    truncated=symbols.get("truncated", False),
+                )
         except Exception:
             logger.warning(f"Discarding unreadable explore cache at {self._path}")
             self._list.clear()
             self._describe.clear()
             self._find.clear()
+            self._symbols = None
 
     def _persist(self) -> None:
         try:
@@ -402,6 +450,7 @@ class ConnectionCache:
                     for key, desc in self._describe.items()
                 },
                 "find": self._find,
+                "symbols": asdict(self._symbols) if self._symbols else None,
             }
             tmp = self._path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, indent=2, default=json_default))

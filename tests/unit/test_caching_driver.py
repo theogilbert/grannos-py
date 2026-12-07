@@ -1,7 +1,7 @@
 import pathlib
 from datetime import datetime
 from decimal import Decimal
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -10,6 +10,8 @@ from grannos.explore_cache import CachingDriver, ConnectionCache
 from grannos.protocol import (
     EntityDescription,
     ExploreItem,
+    ExploreSymbol,
+    ExploreSymbolsResult,
     FieldDescription,
     IndexDescription,
     IndexKeyField,
@@ -498,3 +500,63 @@ class TestExploreFind:
         )
         assert await reopened.explore_find(NodeType.TABLE, "t", []) == [["t"]]
         searchable.explore_list.assert_not_awaited()
+
+
+class TestSymbolIndex:
+    """The symbol index comes from the driver's own listing where it has one,
+    else the walker, and is cached until any reset."""
+
+    @pytest.fixture
+    def walkable(self, inner: AsyncMock) -> AsyncMock:
+        inner.FIND_PATHS = {NodeType.TABLE: [["*"]]}
+        inner.SYMBOL_TYPES = [NodeType.TABLE]
+        inner.explore_symbols.return_value = None
+        return inner
+
+    async def test_walks_the_symbol_types_when_the_driver_lists_none(
+        self, driver: CachingDriver, walkable: AsyncMock
+    ) -> None:
+        assert await driver.symbol_index() == ExploreSymbolsResult(
+            symbols=[ExploreSymbol(path=["t"], name="t", type=NodeType.TABLE)]
+        )
+
+    async def test_uses_the_driver_listing_when_it_has_one(
+        self, driver: CachingDriver, walkable: AsyncMock
+    ) -> None:
+        own = [ExploreSymbol(path=["x"], name="x", type=NodeType.TABLE)]
+        walkable.explore_symbols.return_value = own
+        assert (await driver.symbol_index()).symbols == own
+        walkable.explore_list.assert_not_awaited()
+
+    async def test_is_served_from_the_cache_on_a_repeated_request(
+        self, driver: CachingDriver, walkable: AsyncMock
+    ) -> None:
+        await driver.symbol_index()
+        await driver.symbol_index()
+        walkable.explore_symbols.assert_awaited_once()
+
+    async def test_any_reset_drops_the_cached_index(
+        self, driver: CachingDriver, walkable: AsyncMock
+    ) -> None:
+        await driver.symbol_index()
+        driver.reset_cache(["t"])
+        await driver.symbol_index()
+        assert walkable.explore_symbols.await_count == 2
+
+    async def test_index_survives_a_reload_from_disk(
+        self, driver: CachingDriver, walkable: AsyncMock, tmp_path: pathlib.Path
+    ) -> None:
+        first = await driver.symbol_index()
+        reloaded = ConnectionCache(PARAMS, tmp_path / "c.json")
+        assert reloaded.get_symbols() == first
+
+    async def test_marks_the_index_truncated_when_cut_to_size(
+        self, driver: CachingDriver, walkable: AsyncMock
+    ) -> None:
+        walkable.explore_symbols.return_value = [
+            ExploreSymbol(path=[n], name=n, type=NodeType.TABLE) for n in "abc"
+        ]
+        with patch("grannos.explore_symbols.MAX_SYMBOLS", 2):
+            result = await driver.symbol_index()
+        assert result.truncated
+        assert [s.name for s in result.symbols] == ["a", "b"]

@@ -99,6 +99,8 @@ class MongoDriver(MongoMeta, BaseDriver):
         NodeType.GRIDFS_BUCKET: [["*", "gridfs", "*"]],
     }
 
+    SYMBOL_TYPES = [NodeType.COLLECTION, NodeType.GRIDFS_BUCKET]
+
     def __init__(
         self,
         params: dict[str, Any],

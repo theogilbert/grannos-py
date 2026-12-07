@@ -74,6 +74,8 @@ class Neo4jDriver(Neo4jMeta, BaseDriver):
         NodeType.INDEX: [["indexes", "*"]],
     }
 
+    SYMBOL_TYPES = [NodeType.LABEL, NodeType.RELATIONSHIP_TYPE, NodeType.PROPERTY]
+
     def __init__(
         self,
         params: dict[str, Any],

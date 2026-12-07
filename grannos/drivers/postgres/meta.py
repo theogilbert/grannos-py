@@ -1,6 +1,6 @@
 """Capabilities of the PostgreSQL driver, importable without its client package."""
 
-from ...protocol import DriverParam, Language, NodeType, ParamType
+from ...protocol import DriverParam, Language, ParamType
 from ..base import DriverMeta
 
 
@@ -12,8 +12,6 @@ class PostgresMeta(DriverMeta):
     LABEL = "PostgreSQL"
 
     LANGUAGES = [Language.SQL]
-
-    SEARCH_TYPES = [NodeType.TABLE]
 
     PARAMS: list[DriverParam] = [
         DriverParam(key="host", type=ParamType.STRING, label="Host"),

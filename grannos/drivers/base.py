@@ -14,6 +14,7 @@ from ..protocol import (
     DownloadResult,
     DriverParam,
     ExploreItem,
+    ExploreSymbol,
     HistogramResult,
     Language,
     LobPlaceholder,
@@ -281,15 +282,6 @@ class DriverMeta:
     """Whether this driver implements :meth:`histogram`. Advertised to clients
     as ``supports_histogram`` so they only offer the view where it works."""
 
-    SEARCH_TYPES: ClassVar[list[NodeType]] = []
-    """The node types a search by name alone looks for — this driver's
-    entities, the things a user names without knowing where they live.
-    Advertised to clients as ``search_types``, each one an ``explore.find``
-    ``type`` the driver resolves. Fields are left out: one searched across
-    every entity is too broad for ``explore.find`` to answer. A table type
-    covers views too, since ``explore.find`` treats the two alike. Empty for a
-    driver with nothing to search."""
-
 
 class BaseDriver(DriverMeta, ABC):
     """Base class for all database drivers.
@@ -313,6 +305,14 @@ class BaseDriver(DriverMeta, ABC):
     nested prefixes), which makes it unsearchable. See
     :mod:`grannos.explore_find`.
     """
+
+    SYMBOL_TYPES: ClassVar[list[NodeType]] = []
+    """The kinds of node ``explore.symbols`` lists when this driver does not
+    override :meth:`explore_symbols`: each listed through its ``FIND_PATHS``
+    templates, in this order, so put entities before their fields. Leave out a
+    kind whose listing costs a query per parent (a column found table by
+    table) unless the parents are few. A table type yields views too, sharing
+    their templates."""
 
     TREE_VERSION: ClassVar[int] = 1
     """Version of the shape of this driver's explore tree. Bump it when paths
@@ -416,6 +416,20 @@ class BaseDriver(DriverMeta, ABC):
             FindNotSupported: To hand the search to the generic walker.
         """
         raise FindNotSupported
+
+    async def explore_symbols(self) -> list[ExploreSymbol] | None:
+        """List every searchable node of this connection, for ``explore.symbols``.
+
+        Not implemented here: None hands the listing to the generic walker over
+        :data:`SYMBOL_TYPES` (see :mod:`grannos.explore_symbols`). A driver whose
+        catalog can list its entities and their fields in a query or two
+        overrides this, building each symbol with
+        :func:`~grannos.explore_symbols.make_symbol`.
+
+        Returns:
+            The symbols, entities before fields — or None for the walker.
+        """
+        return None
 
     async def explore_preview(self, path: list[str]) -> ReadResult | None:
         """Return a sample of rows for the node at the given path.
