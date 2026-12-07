@@ -57,7 +57,7 @@ async def walk_find(
         templates: The driver's ``FIND_PATHS``.
         node_type: Kind of node to find, as a key of *templates*. A kind the
             driver does not declare yields no matches.
-        name: Symbol name, matched case-insensitively (see :func:`_prefer_exact`).
+        name: Symbol name, matched case-insensitively (see :func:`prefer_exact`).
         scopes: Ancestor restrictions; see :class:`~grannos.protocol.SearchScope`.
 
     Returns:
@@ -83,7 +83,7 @@ async def walk_find(
             name,
             matches,
         )
-    return _dedupe(_prefer_exact(matches, name))
+    return _dedupe(prefer_exact(matches, name))
 
 
 def _constraints(
@@ -181,7 +181,24 @@ class _Budget:
         return await self._list_fn(path)
 
 
-def _prefer_exact(matches: list[list[str]], name: str) -> list[list[str]]:
+def scope_names(scopes: list[SearchScope], *types: NodeType) -> tuple[str, ...]:
+    """Return the names of every scope of one of *types*, folded to lowercase
+    and sorted — for a driver's own find query, which matches them
+    case-insensitively the way the walker does. Empty when no scope has one of
+    *types*, which leaves that level unconstrained."""
+    wanted = {str(t) for t in types}
+    return tuple(sorted({s.name.casefold() for s in scopes if s.type in wanted}))
+
+
+def lowered_in(column: str, names: tuple[str, ...], marker: str) -> str:
+    """Render ``AND LOWER(column) IN (...)`` with one bind *marker* per name,
+    or nothing when *names* is empty. Pair with :func:`scope_names`."""
+    if not names:
+        return ""
+    return f" AND LOWER({column}) IN ({', '.join([marker] * len(names))})"
+
+
+def prefer_exact(matches: list[list[str]], name: str) -> list[list[str]]:
     """Drop case-insensitive matches when exact ones exist.
 
     Names are matched case-insensitively because a symbol as written in a query

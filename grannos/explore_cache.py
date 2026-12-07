@@ -200,7 +200,7 @@ def find_key(node_type: str, name: str, scopes: list[SearchScope]) -> str:
     Scopes are sorted and case-folded: they are a *set* of constraints, and both
     resolvers match a scope name case-insensitively, so neither their order nor
     their casing can change the answer. *name* is kept verbatim — it cannot be
-    folded, since an exact-case match outranks an inexact one (``_prefer_exact``).
+    folded, since an exact-case match outranks an inexact one (``prefer_exact``).
     """
     folded = sorted([s.type, s.name.casefold()] for s in scopes)
     return json.dumps([node_type, name, folded])
