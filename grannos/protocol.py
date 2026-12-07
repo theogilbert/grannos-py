@@ -20,7 +20,7 @@ from uuid import UUID
 logger = logging.getLogger(__name__)
 
 
-PROTOCOL_VERSION = "1.3"
+PROTOCOL_VERSION = "1.4"
 """Wire-protocol version this server implements, as ``"<major>.<minor>"``.
 
 Bump ``major`` for changes that break existing clients (removed/renamed
@@ -703,6 +703,11 @@ class Driver:
     """Whether this driver answers ``execute.histogram`` — a count of matching
     documents per time bucket for a query. Clients should offer a histogram
     view only for drivers that do."""
+    search_types: list[NodeType] = field(default_factory=list)
+    """Node types a search by name alone looks for — each an ``explore.find``
+    ``type`` this driver resolves, covering its entities (tables, collections,
+    metrics, …) but not their fields. Empty when the driver has nothing to
+    search."""
 
 
 # --- Method results -------------------------------------------------------

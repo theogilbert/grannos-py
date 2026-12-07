@@ -1,6 +1,6 @@
 """Capabilities of the SQL Server driver, importable without its client package."""
 
-from ...protocol import DriverParam, DriverParamChoice, Language, ParamType
+from ...protocol import DriverParam, DriverParamChoice, Language, NodeType, ParamType
 from ..base import DriverMeta
 
 
@@ -12,6 +12,8 @@ class SQLServerMeta(DriverMeta):
     LABEL = "SQL Server"
 
     LANGUAGES = [Language.SQL]
+
+    SEARCH_TYPES = [NodeType.TABLE]
 
     PARAMS: list[DriverParam] = [
         DriverParam(key="host", type=ParamType.STRING, label="Host"),

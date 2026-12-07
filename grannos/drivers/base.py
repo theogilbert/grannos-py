@@ -281,6 +281,15 @@ class DriverMeta:
     """Whether this driver implements :meth:`histogram`. Advertised to clients
     as ``supports_histogram`` so they only offer the view where it works."""
 
+    SEARCH_TYPES: ClassVar[list[NodeType]] = []
+    """The node types a search by name alone looks for — this driver's
+    entities, the things a user names without knowing where they live.
+    Advertised to clients as ``search_types``, each one an ``explore.find``
+    ``type`` the driver resolves. Fields are left out: one searched across
+    every entity is too broad for ``explore.find`` to answer. A table type
+    covers views too, since ``explore.find`` treats the two alike. Empty for a
+    driver with nothing to search."""
+
 
 class BaseDriver(DriverMeta, ABC):
     """Base class for all database drivers.

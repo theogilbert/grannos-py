@@ -7,6 +7,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 import pytest
 
 from grannos.dispatcher import Connection, Dispatcher, DispatchError, IdleTimer
+from grannos.drivers import _REGISTRY, RegisteredDriver, get_driver
 from grannos.drivers.base import ConnectionLostError, DriverError, DriverSettings
 from grannos.protocol import (
     PROTOCOL_VERSION,
@@ -29,6 +30,7 @@ from grannos.protocol import (
     HistogramBucket,
     HistogramResult,
     MessageLevel,
+    NodeType,
     Method,
     OkResult,
     ParamType,
@@ -230,6 +232,20 @@ class TestCapabilities:
         if "elasticsearch" not in drivers_by_name:
             pytest.skip("elasticsearch driver not installed")
         assert drivers_by_name["elasticsearch"].supports_histogram is True
+
+    async def test_sqlite_search_types_are_tables(self, dispatcher: Dispatcher) -> None:
+        result = await dispatcher.dispatch(Method.CAPABILITIES, {}, noop_progress)
+        assert isinstance(result, CapabilitiesResult)
+        sqlite = next(t for t in result.drivers if t.driver == "sqlite")
+        assert sqlite.search_types == [NodeType.TABLE]
+
+    @pytest.mark.parametrize("entry", _REGISTRY, ids=lambda e: e.module)
+    def test_search_types_are_findable(self, entry: RegisteredDriver) -> None:
+        try:
+            driver_cls = get_driver(entry.module)
+        except ValueError:
+            pytest.skip(f"{entry.module} driver not installed")
+        assert set(driver_cls.SEARCH_TYPES) <= set(driver_cls.FIND_PATHS)
 
 
 class TestDriverHelp:

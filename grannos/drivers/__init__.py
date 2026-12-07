@@ -90,6 +90,7 @@ def list_drivers() -> list[Driver]:
                 supports_writes=meta.SUPPORTS_WRITES,
                 languages=meta.LANGUAGES,
                 supports_histogram=meta.SUPPORTS_HISTOGRAM,
+                search_types=meta.SEARCH_TYPES,
             )
         )
     return result

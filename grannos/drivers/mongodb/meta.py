@@ -1,6 +1,6 @@
 """Capabilities of the MongoDB driver, importable without its client package."""
 
-from ...protocol import DriverParam, Language, ParamType
+from ...protocol import DriverParam, Language, NodeType, ParamType
 from ..base import DriverMeta
 
 
@@ -12,6 +12,8 @@ class MongoMeta(DriverMeta):
     LABEL = "MongoDB"
 
     LANGUAGES = [Language.MONGO]
+
+    SEARCH_TYPES = [NodeType.COLLECTION, NodeType.GRIDFS_BUCKET]
 
     PARAMS: list[DriverParam] = [
         DriverParam(

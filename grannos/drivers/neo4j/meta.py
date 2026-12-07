@@ -1,6 +1,6 @@
 """Capabilities of the Neo4j driver, importable without its client package."""
 
-from ...protocol import DriverParam, Language, ParamType
+from ...protocol import DriverParam, Language, NodeType, ParamType
 from ..base import DriverMeta
 
 
@@ -12,6 +12,8 @@ class Neo4jMeta(DriverMeta):
     LABEL = "Neo4j"
 
     LANGUAGES = [Language.CYPHER]
+
+    SEARCH_TYPES = [NodeType.LABEL, NodeType.RELATIONSHIP_TYPE]
 
     PARAMS: list[DriverParam] = [
         DriverParam(

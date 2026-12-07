@@ -1,6 +1,6 @@
 """Capabilities of the SQLite driver, importable without its client package."""
 
-from ...protocol import DriverParam, Language, ParamType
+from ...protocol import DriverParam, Language, NodeType, ParamType
 from ..base import DriverMeta
 
 
@@ -12,6 +12,8 @@ class SQLiteMeta(DriverMeta):
     LABEL = "SQLite"
 
     LANGUAGES = [Language.SQL]
+
+    SEARCH_TYPES = [NodeType.TABLE]
 
     PARAMS: list[DriverParam] = [
         DriverParam(key="database", type=ParamType.STRING, label="Database file path"),

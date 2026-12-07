@@ -1,6 +1,6 @@
 """Capabilities of the Elasticsearch driver, importable without its client package."""
 
-from ...protocol import DriverParam, DriverParamChoice, Language, ParamType
+from ...protocol import DriverParam, DriverParamChoice, Language, NodeType, ParamType
 from ..base import DriverMeta
 
 DEFAULT_TIME_FIELD = "@timestamp"
@@ -18,6 +18,9 @@ class ElasticsearchMeta(DriverMeta):
     # Lucene first: it is the default query mode. Each query_mode choice
     # names the language it switches to; ES|QL has none of its own yet.
     LANGUAGES = [Language.LUCENE, Language.ES_CONSOLE]
+
+    # An index search also matches aliases (see the driver's FIND_PATHS).
+    SEARCH_TYPES = [NodeType.INDEX]
 
     PARAMS: list[DriverParam] = [
         DriverParam(key="host", type=ParamType.STRING, label="Host"),

@@ -1,6 +1,6 @@
 """Capabilities of the Oracle driver, importable without its client package."""
 
-from ...protocol import DriverParam, Language, ParamType
+from ...protocol import DriverParam, Language, NodeType, ParamType
 from ..base import DriverMeta
 
 
@@ -12,6 +12,8 @@ class OracleMeta(DriverMeta):
     LABEL = "Oracle"
 
     LANGUAGES = [Language.SQL]
+
+    SEARCH_TYPES = [NodeType.TABLE]
 
     PARAMS: list[DriverParam] = [
         DriverParam(key="host", type=ParamType.STRING, label="Host"),

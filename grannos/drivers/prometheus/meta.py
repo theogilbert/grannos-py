@@ -1,6 +1,6 @@
 """Capabilities of the Prometheus driver, importable without its client package."""
 
-from ...protocol import DriverParam, DriverParamChoice, Language, ParamType
+from ...protocol import DriverParam, DriverParamChoice, Language, NodeType, ParamType
 from ..base import DriverMeta
 
 DEFAULT_URL = "http://localhost:9090"
@@ -14,6 +14,8 @@ class PrometheusMeta(DriverMeta):
     LABEL = "Prometheus"
 
     LANGUAGES = [Language.PROMQL]
+
+    SEARCH_TYPES = [NodeType.METRIC, NodeType.JOB]
 
     SUPPORTS_WRITES = False
 

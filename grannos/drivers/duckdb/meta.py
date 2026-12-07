@@ -1,6 +1,6 @@
 """Capabilities of the DuckDB driver, importable without its client package."""
 
-from ...protocol import DriverParam, Language, ParamType
+from ...protocol import DriverParam, Language, NodeType, ParamType
 from ..base import DriverMeta
 
 
@@ -12,6 +12,8 @@ class DuckDBMeta(DriverMeta):
     LABEL = "DuckDB"
 
     LANGUAGES = [Language.SQL]
+
+    SEARCH_TYPES = [NodeType.TABLE]
 
     PARAMS: list[DriverParam] = [
         DriverParam(
