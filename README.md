@@ -77,7 +77,8 @@ Communication uses newline-delimited JSON (one message per line). See [docs/prot
 - **`connect`** — open a database connection, returns a `connection_id`
 - **`disconnect`** — close a connection
 - **`execute`** — run a query against the connected database
-  - Query with results → `{"columns": [...], "rows": [...], "rows_total": N}` (`rows_total` is the total number of matching rows; may exceed `len(rows)` when the driver applies a default fetch limit)
+  - Query with results → `{"columns": [...], "rows": [...], "rows_total": N, "result_id": ..., "has_more": ...}` (`rows_total` is the total number of matching rows, may exceed `len(rows)`, and is `null` when not yet known)
+  - Pass `"page_size": N` to get the first `N` rows only; while `has_more` is true, the rest is read with `execute.fetch`
   - Write operation → `{"rows_affected": N}`
 
   Query syntax depends on the driver. Examples:
@@ -107,6 +108,8 @@ Communication uses newline-delimited JSON (one message per line). See [docs/prot
   rate(http_requests_total[5m])
   ```
 
+- **`execute.fetch`** — read the next page of a result opened by a paged `execute`
+- **`execute.close`** — close such a result before it has been read to the end
 - **`cancel`** — cancel an in-flight request by its id
 - **`explore.list`** — list child nodes in the database object tree (schemas, tables, columns, …)
 - **`explore.describe`** — describe a node: column metadata for a table, index details, and so on
@@ -121,6 +124,8 @@ Long-running operations emit progress notifications before the final response.
 ## Server behaviour
 
 **Idle timeout:** a connection is auto-closed after `idle_timeout` seconds of inactivity. Pass `"idle_timeout": <seconds>` in `connect.params` (default: `600`).
+
+**Paged results:** a connection keeps at most one paged result open. A new `execute` on it, `disconnect`, or 5 minutes without an `execute.fetch` closes it. So does any other request, on drivers that cannot run another statement while a result is open (PostgreSQL, DuckDB, SQL Server).
 
 **Explore cache:** `explore.list` and `explore.describe` results are cached per connection and persisted to `~/.cache/grannos/`. Pass `"reset_cache": true` in any explore request to invalidate the cache for that connection. Passwords are never written to the cache.
 

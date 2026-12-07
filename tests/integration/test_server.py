@@ -92,6 +92,8 @@ class TestHandle:
             "rows_total": 1,
             "duration_ms": ANY,
             "messages": [],
+            "result_id": None,
+            "has_more": False,
         }
 
     async def test_should_return_error_when_execute_is_called_after_disconnect(
@@ -224,4 +226,6 @@ class TestHandle:
             "rows_total": 1,
             "duration_ms": ANY,
             "messages": [],
+            "result_id": None,
+            "has_more": False,
         }

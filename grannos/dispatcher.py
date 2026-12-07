@@ -2,6 +2,7 @@ import asyncio
 import logging
 import pathlib
 import time
+import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -12,6 +13,8 @@ from .drivers.base import (
     ConnectionLostError,
     DriverError,
     DriverSettings,
+    ListRowSource,
+    RowSource,
 )
 from .explore_cache import CachingDriver, ConnectionCache, cache_file
 from .protocol import (
@@ -23,6 +26,7 @@ from .protocol import (
     DriverHelpResult,
     Event,
     EventCallback,
+    ExecuteFetchResult,
     ExecuteHistogramResult,
     ExecuteReadResult,
     ExecuteWriteResult,
@@ -41,6 +45,50 @@ from .protocol import (
 )
 
 logger = logging.getLogger(__name__)
+
+RESULT_IDLE_TIMEOUT = 300.0
+"""Seconds an open result may go unread before the server closes it. Shorter
+than the server-side expiry of a Mongo cursor (10 minutes), and the keep-alive
+of an Elasticsearch point in time is set to outlast it."""
+
+DRAIN_CHUNK = 1000
+"""Rows read per pull when a client asks for a whole result (no ``page_size``)."""
+
+
+class OpenResult:
+    """A paged result kept open on a connection for ``execute.fetch``.
+
+    Args:
+        source: The driver's open result.
+        page_size: Rows per ``execute.fetch`` when the request names no count.
+        read: Rows already sent.
+        on_expire: Called once the result has gone unread for
+            :data:`RESULT_IDLE_TIMEOUT` seconds.
+    """
+
+    def __init__(
+        self,
+        source: RowSource,
+        page_size: int,
+        read: int,
+        on_expire: Callable[["OpenResult"], Awaitable[None]],
+    ) -> None:
+        self.id = uuid.uuid4().hex
+        self.source = source
+        self.page_size = page_size
+        self.read = read
+        self._timer = IdleTimer(RESULT_IDLE_TIMEOUT, lambda _: on_expire(self))
+
+    def touch(self) -> None:
+        """Restart the idle timer after a fetch."""
+        self._timer.reset()
+
+    async def close(self) -> None:
+        self._timer.cancel()
+        try:
+            await self.source.close()
+        except Exception as exc:
+            logger.warning(f"Closing result {self.id} failed: {exc}")
 
 
 class Connection:
@@ -65,13 +113,37 @@ class Connection:
             self._idle_timer = IdleTimer(timeout, self._on_idle_expire)
         self._semaphore = asyncio.Semaphore(max_concurrency)
         """Limits concurrent access to max_concurrency requests."""
+        self.result: OpenResult | None = None
+        """The paged result open for execute.fetch, at most one per connection:
+        a new execute closes it."""
 
     def reset_cache(self, path: list[str]) -> None:
         self.driver.reset_cache(path)
 
+    def open_result(self, source: RowSource, page_size: int, read: int) -> OpenResult:
+        """Keep `source` open for execute.fetch, replacing no other result
+        (callers close the previous one first)."""
+        self.result = OpenResult(source, page_size, read, self._on_result_expire)
+        return self.result
+
+    async def close_result(self) -> None:
+        """Close the open result, if any."""
+        result, self.result = self.result, None
+        if result is not None:
+            await result.close()
+
+    async def _on_result_expire(self, result: OpenResult) -> None:
+        async with self._semaphore:
+            if self.result is result:
+                logger.info(
+                    f"Result {result.id} unread for {RESULT_IDLE_TIMEOUT}s — closing"
+                )
+                await self.close_result()
+
     async def close(self) -> None:
         if self._idle_timer:
             self._idle_timer.cancel()
+        await self.close_result()
         await self.driver.disconnect()
 
     async def __aenter__(self) -> "Connection":
@@ -87,6 +159,7 @@ class Connection:
 
     async def _on_idle_expire(self, timeout: float) -> None:
         logger.info(f"Connection {self.id} idle for {timeout}s — closing")
+        await self.close_result()
         await self.driver.disconnect()
         if self._send_event:
             await self._send_event(
@@ -204,6 +277,14 @@ class Dispatcher:
             case _ if method in self._conn_handlers:
                 conn = self._require_conn(params)
                 async with conn:
+                    if (
+                        method not in (Method.EXECUTE_FETCH, Method.EXECUTE_CLOSE)
+                        and conn.result is not None
+                        and conn.result.source.exclusive
+                    ):
+                        # The open result holds the connection: nothing else
+                        # can run on it until the result is let go.
+                        await conn.close_result()
                     return await self._conn_handlers[method](
                         conn, params, send_progress
                     )
@@ -216,6 +297,8 @@ class Dispatcher:
         return {
             Method.EXECUTE: self._handle_execute,
             Method.EXECUTE_HISTOGRAM: self._handle_execute_histogram,
+            Method.EXECUTE_FETCH: self._handle_execute_fetch,
+            Method.EXECUTE_CLOSE: self._handle_execute_close,
             Method.EXPLORE_LIST: self._handle_explore_list,
             Method.EXPLORE_FIND: self._handle_explore_find,
             Method.EXPLORE_SYMBOLS: self._handle_explore_symbols,
@@ -288,24 +371,106 @@ class Dispatcher:
     ) -> ExecuteReadResult | ExecuteWriteResult:
         query: str = self._require_param(params, "query")
         binds: list[Any] = params.get("params") or []
+        page_size = _parse_count(params.get("page_size"), "page_size")
+        await conn.close_result()
         t0 = time.perf_counter()
-        result = await self._reconnect_and_retry(
-            conn, lambda: conn.driver.execute(query, binds), send_progress
-        )
-        duration_ms = round((time.perf_counter() - t0) * 1000, 3)
-        if isinstance(result, WriteResult):
-            return ExecuteWriteResult(
-                rows_affected=result.rows_affected,
-                duration_ms=duration_ms,
-                messages=result.messages,
+
+        async def run() -> ExecuteReadResult | ExecuteWriteResult:
+            result = await conn.driver.execute(query, binds)
+            if isinstance(result, WriteResult):
+                return ExecuteWriteResult(
+                    rows_affected=result.rows_affected,
+                    duration_ms=0.0,
+                    messages=result.messages,
+                )
+            source = result.source
+            if source is None and page_size is not None:
+                source = ListRowSource(result.columns, result.rows, result.rows_total)
+            if source is None:
+                return ExecuteReadResult(
+                    columns=result.columns,
+                    rows=result.rows,
+                    rows_total=result.rows_total,
+                    duration_ms=0.0,
+                    messages=result.messages,
+                )
+            try:
+                rows, more = await _first_page(source, page_size)
+                messages = result.messages + await source.messages()
+            except BaseException:
+                await source.close()
+                raise
+            result_id = None
+            if more:
+                assert page_size is not None
+                result_id = conn.open_result(source, page_size, len(rows)).id
+            else:
+                await source.close()
+            total = source.rows_total
+            return ExecuteReadResult(
+                columns=list(source.columns),
+                rows=rows,
+                rows_total=total if total is not None or more else len(rows),
+                duration_ms=0.0,
+                messages=messages,
+                result_id=result_id,
+                has_more=more,
             )
-        return ExecuteReadResult(
-            columns=result.columns,
-            rows=result.rows,
-            rows_total=result.rows_total,
-            duration_ms=duration_ms,
-            messages=result.messages,
+
+        out = await self._reconnect_and_retry(conn, run, send_progress)
+        out.duration_ms = round((time.perf_counter() - t0) * 1000, 3)
+        return out
+
+    async def _handle_execute_fetch(
+        self,
+        conn: Connection,
+        params: dict[str, Any],
+        _send_progress: ProgressCallback,
+    ) -> ExecuteFetchResult:
+        result_id: str = self._require_param(params, "result_id")
+        result = conn.result
+        if result is None or result.id != result_id:
+            raise DispatchError(
+                "This result is no longer open — run the query again to read more rows"
+            )
+        count = _parse_count(params.get("count"), "count") or result.page_size
+        t0 = time.perf_counter()
+        try:
+            rows, more = await result.source.fetch(count)
+        except ConnectionLostError as exc:
+            await conn.close_result()
+            raise DriverError(
+                f"{exc or 'Connection lost'} — run the query again to read more rows"
+            ) from exc
+        except BaseException:
+            await conn.close_result()
+            raise
+        result.read += len(rows)
+        total = result.source.rows_total
+        columns = list(result.source.columns)
+        if more:
+            result.touch()
+        else:
+            await conn.close_result()
+            total = total if total is not None else result.read
+        return ExecuteFetchResult(
+            columns=columns,
+            rows=rows,
+            has_more=more,
+            duration_ms=round((time.perf_counter() - t0) * 1000, 3),
+            rows_total=total,
         )
+
+    async def _handle_execute_close(
+        self,
+        conn: Connection,
+        params: dict[str, Any],
+        _send_progress: ProgressCallback,
+    ) -> OkResult:
+        result_id: str = self._require_param(params, "result_id")
+        if conn.result is not None and conn.result.id == result_id:
+            await conn.close_result()
+        return OkResult()
 
     async def _handle_execute_histogram(
         self,
@@ -474,6 +639,8 @@ class Dispatcher:
             return await coro_fn()
         except ConnectionLostError:
             await send_progress("reconnecting", "Connection lost — reconnecting…")
+            # Whatever result was open went down with the connection.
+            await conn.close_result()
             await conn.driver.reconnect()
             await send_progress("executing", "Reconnected — executing request…")
             try:
@@ -509,6 +676,39 @@ def _parse_buckets(raw: Any) -> int:
     if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
         raise DispatchError(f"buckets must be a positive integer, got {raw!r}")
     return min(raw, MAX_HISTOGRAM_BUCKETS)
+
+
+async def _first_page(
+    source: RowSource, page_size: int | None
+) -> tuple[list[list[Any]], bool]:
+    """Read the first page of `source`, or all of it when `page_size` is None.
+
+    Returns:
+        The rows and whether more remain.
+    """
+    if page_size is not None:
+        return await source.fetch(page_size)
+    rows: list[list[Any]] = []
+    more = True
+    while more:
+        chunk, more = await source.fetch(DRAIN_CHUNK)
+        rows.extend(chunk)
+    # Rows read early were padded to the columns known then.
+    width = len(source.columns)
+    return [r + [None] * (width - len(r)) if len(r) < width else r for r in rows], False
+
+
+def _parse_count(raw: Any, name: str) -> int | None:
+    """Parse an optional positive row count (``page_size``, ``count``).
+
+    Raises:
+        DispatchError: If *raw* is present but not a positive integer.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        raise DispatchError(f"{name} must be a positive integer, got {raw!r}")
+    return raw
 
 
 def _parse_scopes(raw: Any) -> list[SearchScope]:

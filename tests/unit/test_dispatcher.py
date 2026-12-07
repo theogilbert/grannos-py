@@ -8,7 +8,13 @@ import pytest
 
 from grannos.dispatcher import Connection, Dispatcher, DispatchError, IdleTimer
 from grannos.drivers import _REGISTRY, RegisteredDriver, get_driver
-from grannos.drivers.base import ConnectionLostError, DriverError, DriverSettings
+from grannos.drivers.base import (
+    CallRowSource,
+    ConnectionLostError,
+    DriverError,
+    DriverSettings,
+    ListRowSource,
+)
 from grannos.protocol import (
     PROTOCOL_VERSION,
     Event,
@@ -17,6 +23,7 @@ from grannos.protocol import (
     DriverHelpResult,
     DriverParam,
     EntityDescription,
+    ExecuteFetchResult,
     ExecuteHistogramResult,
     ExecuteMessage,
     ExecuteReadResult,
@@ -567,6 +574,241 @@ class TestExecute:
             Method.EXECUTE, {"connection_id": conn_id, "query": "SELECT 1"}, progress
         )
         progress.assert_any_await("executing", ANY)
+
+
+class _RecordingSource(ListRowSource):
+    """An in-memory source that records being closed."""
+
+    def __init__(self, n: int, *, exclusive: bool = False) -> None:
+        super().__init__(["id"], [[i] for i in range(n)], rows_total=None)
+        self.rows_total = None
+        self.exclusive = exclusive
+        self.closed = False
+
+    async def _release(self) -> None:
+        self.closed = True
+
+
+async def _execute(disp: Dispatcher, conn_id: str, **params: Any) -> ExecuteReadResult:
+    result = await disp.dispatch(
+        Method.EXECUTE,
+        {"connection_id": conn_id, "query": "SELECT 1", **params},
+        noop_progress,
+    )
+    assert isinstance(result, ExecuteReadResult)
+    return result
+
+
+async def _fetch(disp: Dispatcher, conn_id: str, **params: Any) -> ExecuteFetchResult:
+    result = await disp.dispatch(
+        Method.EXECUTE_FETCH, {"connection_id": conn_id, **params}, noop_progress
+    )
+    assert isinstance(result, ExecuteFetchResult)
+    return result
+
+
+class TestPaging:
+    async def test_first_page_holds_page_size_rows_and_a_result_id(
+        self, connected: tuple[Dispatcher, str, AsyncMock]
+    ) -> None:
+        disp, conn_id, driver = connected
+        driver.execute.return_value = ReadResult(
+            columns=["id"], rows=[], rows_total=None, source=_RecordingSource(5)
+        )
+        result = await _execute(disp, conn_id, page_size=2)
+        assert result.rows == [[0], [1]]
+        assert result.has_more is True
+        assert result.result_id is not None
+        assert result.rows_total is None
+
+    async def test_fetch_reads_the_next_page_and_closes_at_the_end(
+        self, connected: tuple[Dispatcher, str, AsyncMock]
+    ) -> None:
+        disp, conn_id, driver = connected
+        source = _RecordingSource(5)
+        driver.execute.return_value = ReadResult(
+            columns=["id"], rows=[], rows_total=None, source=source
+        )
+        first = await _execute(disp, conn_id, page_size=2)
+        second = await _fetch(disp, conn_id, result_id=first.result_id)
+        assert second.rows == [[2], [3]]
+        assert second.has_more is True
+        assert not source.closed
+        last = await _fetch(disp, conn_id, result_id=first.result_id)
+        assert last.rows == [[4]]
+        assert last.has_more is False
+        assert last.rows_total == 5
+        assert source.closed
+
+    async def test_fetch_count_overrides_the_page_size(
+        self, connected: tuple[Dispatcher, str, AsyncMock]
+    ) -> None:
+        disp, conn_id, driver = connected
+        driver.execute.return_value = ReadResult(
+            columns=["id"], rows=[], rows_total=None, source=_RecordingSource(10)
+        )
+        first = await _execute(disp, conn_id, page_size=2)
+        more = await _fetch(disp, conn_id, result_id=first.result_id, count=5)
+        assert more.rows == [[2], [3], [4], [5], [6]]
+
+    async def test_result_that_fits_one_page_is_closed_with_a_known_total(
+        self, connected: tuple[Dispatcher, str, AsyncMock]
+    ) -> None:
+        disp, conn_id, driver = connected
+        source = _RecordingSource(2)
+        driver.execute.return_value = ReadResult(
+            columns=["id"], rows=[], rows_total=None, source=source
+        )
+        result = await _execute(disp, conn_id, page_size=2)
+        assert result.has_more is False
+        assert result.result_id is None
+        assert result.rows_total == 2
+        assert source.closed
+
+    async def test_without_page_size_the_whole_result_is_read(
+        self, connected: tuple[Dispatcher, str, AsyncMock]
+    ) -> None:
+        disp, conn_id, driver = connected
+        source = _RecordingSource(2500)
+        driver.execute.return_value = ReadResult(
+            columns=["id"], rows=[], rows_total=None, source=source
+        )
+        result = await _execute(disp, conn_id)
+        assert len(result.rows) == 2500
+        assert result.has_more is False
+        assert result.rows_total == 2500
+        assert source.closed
+
+    async def test_rows_read_whole_by_the_driver_are_paged_too(
+        self, connected: tuple[Dispatcher, str, AsyncMock]
+    ) -> None:
+        disp, conn_id, driver = connected
+        driver.execute.return_value = ReadResult(
+            columns=["id"], rows=[[1], [2], [3]], rows_total=3
+        )
+        result = await _execute(disp, conn_id, page_size=2)
+        assert result.rows == [[1], [2]]
+        assert result.has_more is True
+        assert result.rows_total == 3
+
+    async def test_new_execute_closes_the_open_result(
+        self, connected: tuple[Dispatcher, str, AsyncMock]
+    ) -> None:
+        disp, conn_id, driver = connected
+        source = _RecordingSource(5)
+        driver.execute.return_value = ReadResult(
+            columns=["id"], rows=[], rows_total=None, source=source
+        )
+        first = await _execute(disp, conn_id, page_size=2)
+        driver.execute.return_value = ReadResult(columns=[], rows=[], rows_total=0)
+        await _execute(disp, conn_id, page_size=2)
+        assert source.closed
+        with pytest.raises(DispatchError, match="no longer open"):
+            await _fetch(disp, conn_id, result_id=first.result_id)
+
+    async def test_execute_close_closes_the_result(
+        self, connected: tuple[Dispatcher, str, AsyncMock]
+    ) -> None:
+        disp, conn_id, driver = connected
+        source = _RecordingSource(5)
+        driver.execute.return_value = ReadResult(
+            columns=["id"], rows=[], rows_total=None, source=source
+        )
+        first = await _execute(disp, conn_id, page_size=2)
+        result = await disp.dispatch(
+            Method.EXECUTE_CLOSE,
+            {"connection_id": conn_id, "result_id": first.result_id},
+            noop_progress,
+        )
+        assert result == OkResult()
+        assert source.closed
+
+    async def test_other_requests_close_an_exclusive_result(
+        self, connected: tuple[Dispatcher, str, AsyncMock]
+    ) -> None:
+        disp, conn_id, driver = connected
+        source = _RecordingSource(5, exclusive=True)
+        driver.execute.return_value = ReadResult(
+            columns=["id"], rows=[], rows_total=None, source=source
+        )
+        await _execute(disp, conn_id, page_size=2)
+        await disp.dispatch(
+            Method.EXPLORE_LIST, {"connection_id": conn_id, "path": []}, noop_progress
+        )
+        assert source.closed
+
+    async def test_other_requests_leave_a_shared_result_open(
+        self, connected: tuple[Dispatcher, str, AsyncMock]
+    ) -> None:
+        disp, conn_id, driver = connected
+        source = _RecordingSource(5)
+        driver.execute.return_value = ReadResult(
+            columns=["id"], rows=[], rows_total=None, source=source
+        )
+        first = await _execute(disp, conn_id, page_size=2)
+        await disp.dispatch(
+            Method.EXPLORE_LIST, {"connection_id": conn_id, "path": []}, noop_progress
+        )
+        assert not source.closed
+        more = await _fetch(disp, conn_id, result_id=first.result_id)
+        assert more.rows == [[2], [3]]
+
+    async def test_disconnect_closes_the_open_result(
+        self, connected: tuple[Dispatcher, str, AsyncMock]
+    ) -> None:
+        disp, conn_id, driver = connected
+        source = _RecordingSource(5)
+        driver.execute.return_value = ReadResult(
+            columns=["id"], rows=[], rows_total=None, source=source
+        )
+        await _execute(disp, conn_id, page_size=2)
+        await disp.dispatch(
+            Method.DISCONNECT, {"connection_id": conn_id}, noop_progress
+        )
+        assert source.closed
+
+    async def test_fetch_reports_columns_added_by_later_rows(
+        self, connected: tuple[Dispatcher, str, AsyncMock]
+    ) -> None:
+        disp, conn_id, driver = connected
+        docs = [[1], [2], [3, "x"]]
+
+        async def pull(n: int) -> list[list[Any]]:
+            out = docs[:n]
+            del docs[:n]
+            if any(len(r) > 1 for r in out):
+                source.columns = ["a", "b"]
+            return out
+
+        source = CallRowSource(["a"], pull)
+        driver.execute.return_value = ReadResult(
+            columns=["a"], rows=[], rows_total=None, source=source
+        )
+        first = await _execute(disp, conn_id, page_size=1)
+        assert first.columns == ["a"]
+        more = await _fetch(disp, conn_id, result_id=first.result_id, count=2)
+        assert more.columns == ["a", "b"]
+        assert more.rows == [[2, None], [3, "x"]]
+
+    async def test_unread_result_is_closed_after_the_idle_timeout(
+        self, connected: tuple[Dispatcher, str, AsyncMock]
+    ) -> None:
+        disp, conn_id, driver = connected
+        source = _RecordingSource(5)
+        driver.execute.return_value = ReadResult(
+            columns=["id"], rows=[], rows_total=None, source=source
+        )
+        with patch("grannos.dispatcher.RESULT_IDLE_TIMEOUT", 0.01):
+            await _execute(disp, conn_id, page_size=2)
+            await asyncio.sleep(0.05)
+        assert source.closed
+
+    async def test_rejects_a_non_positive_page_size(
+        self, connected: tuple[Dispatcher, str, AsyncMock]
+    ) -> None:
+        disp, conn_id, _ = connected
+        with pytest.raises(DispatchError, match="page_size"):
+            await _execute(disp, conn_id, page_size=0)
 
 
 class TestSessionSet:

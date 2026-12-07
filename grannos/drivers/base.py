@@ -3,7 +3,7 @@ import base64
 import threading
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, time
 from decimal import Decimal
@@ -13,6 +13,7 @@ from ..protocol import (
     DescribeResult,
     DownloadResult,
     DriverParam,
+    ExecuteMessage,
     ExploreItem,
     ExploreSymbol,
     HistogramResult,
@@ -203,6 +204,139 @@ def group_references_by_ref_column(
     return by_ref_column
 
 
+class RowSource(ABC):
+    """An open query result, read a page at a time.
+
+    A driver returns one as :attr:`ReadResult.source` rather than reading every
+    row up front; the dispatcher then reads the first page and keeps the source
+    open for ``execute.fetch`` until it is exhausted or closed. Subclasses
+    implement :meth:`_pull`; :meth:`fetch` adds a one-row lookahead on top, so
+    the last page reports ``has_more`` false without a further, empty fetch.
+
+    Args:
+        columns: The result's column names. A document result whose later rows
+            bring new fields appends them here as it reads; it never reorders
+            or drops a name.
+        exclusive: True when the source holds the connection so that no other
+            statement can run on it until the source is closed (a psycopg
+            stream, a DuckDB pending result, a SQL Server cursor without MARS).
+            The dispatcher closes an exclusive source before any other request
+            on its connection.
+        rows_total: Total rows the query matches, when the driver knows it
+            without reading them all (an Elasticsearch hit count).
+    """
+
+    def __init__(
+        self,
+        columns: list[str],
+        *,
+        exclusive: bool = False,
+        rows_total: int | None = None,
+    ) -> None:
+        self.columns = columns
+        self.exclusive = exclusive
+        self.rows_total = rows_total
+        self._ahead: list[list[Any]] = []
+        """Rows read past the last page returned."""
+        self._done = False
+        """Whether _pull has reported the end of the result."""
+        self._closed = False
+
+    @abstractmethod
+    async def _pull(self, n: int) -> list[list[Any]]:
+        """Read up to `n` more rows; an empty list means the result is exhausted.
+
+        Fewer than `n` rows does not by itself mean the end (a filtered S3
+        listing can come back short), so :meth:`fetch` asks again until a pull
+        comes back empty.
+        """
+
+    async def _release(self) -> None:
+        """Free what the open result holds (cursor, session, point in time)."""
+
+    async def messages(self) -> list[ExecuteMessage]:
+        """Out-of-band messages the statement produced, read after the first page."""
+        return []
+
+    async def fetch(self, n: int) -> tuple[list[list[Any]], bool]:
+        """Read the next `n` rows.
+
+        Returns:
+            The rows, each padded to the current :attr:`columns`, and whether
+            more remain.
+        """
+        rows = self._ahead
+        while len(rows) <= n and not self._done:
+            more = await self._pull(n + 1 - len(rows))
+            if not more:
+                self._done = True
+            rows = rows + more
+        page, self._ahead = rows[:n], rows[n:]
+        width = len(self.columns)
+        page = [r + [None] * (width - len(r)) if len(r) < width else r for r in page]
+        return page, bool(self._ahead)
+
+    async def close(self) -> None:
+        """Release the result; safe to call more than once."""
+        if self._closed:
+            return
+        self._closed = True
+        await self._release()
+
+
+class ListRowSource(RowSource):
+    """A result already read whole, handed out a page at a time — so a client
+    pages every result the same way, whichever driver produced it."""
+
+    def __init__(
+        self, columns: list[str], rows: list[list[Any]], rows_total: int | None = None
+    ) -> None:
+        super().__init__(
+            columns, rows_total=rows_total if rows_total is not None else len(rows)
+        )
+        self._rows = rows
+        self._pos = 0
+
+    async def _pull(self, n: int) -> list[list[Any]]:
+        chunk = self._rows[self._pos : self._pos + n]
+        self._pos += len(chunk)
+        return chunk
+
+
+class CallRowSource(RowSource):
+    """A :class:`RowSource` over a driver's own pull and release callables,
+    for drivers whose open result needs no state beyond what those close over.
+
+    Args:
+        columns: See :class:`RowSource`.
+        pull: Reads up to n more rows, empty at the end (see
+            :meth:`RowSource._pull`).
+        release: Frees the open result; None if there is nothing to free.
+        exclusive: See :class:`RowSource`.
+        rows_total: See :class:`RowSource`.
+    """
+
+    def __init__(
+        self,
+        columns: list[str],
+        pull: Callable[[int], Awaitable[list[list[Any]]]],
+        release: Callable[[], Awaitable[None]] | None = None,
+        *,
+        exclusive: bool = False,
+        rows_total: int | None = None,
+    ) -> None:
+        super().__init__(columns, exclusive=exclusive, rows_total=rows_total)
+        self._pull_fn = pull
+        self._release_fn = release
+
+    async def _pull(self, n: int) -> list[list[Any]]:
+        return await self._pull_fn(n)
+
+    async def _release(self) -> None:
+        if self._release_fn is not None:
+            await self._release_fn()
+
+
 @dataclass(frozen=True)
 class DriverSettings:
     """Server-level configuration injected into every driver on connect."""
@@ -370,7 +504,10 @@ class BaseDriver(DriverMeta, ABC):
             binds: Positional bind parameters.
 
         Returns:
-            ReadResult for queries that return rows, DMLResult for write operations.
+            ReadResult for queries that return rows, WriteResult for write
+            operations. A driver that can read its rows lazily returns them
+            as the ReadResult's ``source`` (see :class:`RowSource`) with
+            ``rows`` empty, and the dispatcher reads them a page at a time.
 
         Raises:
             ConnectionLostError: If the connection was lost during execution.

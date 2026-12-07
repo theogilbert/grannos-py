@@ -6,13 +6,16 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 from grannos.drivers.base import (
     BaseDriver,
+    CallRowSource,
     DriverError,
     DriverSettings,
+    ListRowSource,
     build_column_samples,
     check_cancelled,
     open_blocking,
@@ -345,3 +348,33 @@ class TestOpenBlocking:
         release.set()
         await asyncio.sleep(0.05)
         assert closed == []
+
+
+class TestRowSource:
+    async def test_fetch_reports_more_while_rows_remain(self) -> None:
+        source = ListRowSource(["id"], [[1], [2], [3]])
+        assert await source.fetch(2) == ([[1], [2]], True)
+        assert await source.fetch(2) == ([[3]], False)
+
+    async def test_fetch_of_an_exact_multiple_ends_without_an_empty_page(
+        self,
+    ) -> None:
+        source = ListRowSource(["id"], [[1], [2]])
+        assert await source.fetch(2) == ([[1], [2]], False)
+
+    async def test_fetch_keeps_pulling_after_a_short_pull(self) -> None:
+        chunks = [[[1]], [[2], [3]], []]
+        pull = AsyncMock(side_effect=chunks)
+        source = CallRowSource(["id"], pull)
+        assert await source.fetch(2) == ([[1], [2]], True)
+
+    async def test_fetch_pads_rows_to_the_current_columns(self) -> None:
+        source = CallRowSource(["a", "b"], AsyncMock(side_effect=[[[1]], []]))
+        assert await source.fetch(5) == ([[1, None]], False)
+
+    async def test_close_releases_once(self) -> None:
+        release = AsyncMock()
+        source = CallRowSource(["id"], AsyncMock(return_value=[]), release)
+        await source.close()
+        await source.close()
+        release.assert_awaited_once()

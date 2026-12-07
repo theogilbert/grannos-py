@@ -64,7 +64,7 @@ class TestExecuteInstant:
         assert "instance" in result.columns
         assert "timestamp" in result.columns
         assert "value" in result.columns
-        assert result.rows_total >= 1
+        assert (result.rows_total or 0) >= 1
 
     async def test_no_match_returns_empty(self, driver: PrometheusDriver) -> None:
         result = await driver.execute("nonexistent_metric_xyz", [])
@@ -78,7 +78,7 @@ class TestExecuteInstant:
     async def test_ignores_comments(self, driver: PrometheusDriver) -> None:
         result = await driver.execute("# all targets\nup # scraped", [])
         assert isinstance(result, ReadResult)
-        assert result.rows_total >= 1
+        assert (result.rows_total or 0) >= 1
 
 
 class TestExecuteRange:
@@ -88,14 +88,14 @@ class TestExecuteRange:
         result = await range_driver.execute("-1m,now,15s | up", [])
         assert isinstance(result, ReadResult)
         assert "timestamp" in result.columns
-        assert result.rows_total >= 1
+        assert (result.rows_total or 0) >= 1
 
     async def test_ignores_comments(self, range_driver: PrometheusDriver) -> None:
         result = await range_driver.execute(
             "# last | minute\n-1m,now,15s | up # all", []
         )
         assert isinstance(result, ReadResult)
-        assert result.rows_total >= 1
+        assert (result.rows_total or 0) >= 1
 
     async def test_missing_separator_raises(
         self, range_driver: PrometheusDriver

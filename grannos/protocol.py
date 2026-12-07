@@ -14,13 +14,16 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
+
+if TYPE_CHECKING:
+    from .drivers.base import RowSource
 
 logger = logging.getLogger(__name__)
 
 
-PROTOCOL_VERSION = "1.4"
+PROTOCOL_VERSION = "1.5"
 """Wire-protocol version this server implements, as ``"<major>.<minor>"``.
 
 Bump ``major`` for changes that break existing clients (removed/renamed
@@ -40,6 +43,8 @@ class Method(StrEnum):
     DISCONNECT = "disconnect"
     EXECUTE = "execute"
     EXECUTE_HISTOGRAM = "execute.histogram"
+    EXECUTE_FETCH = "execute.fetch"
+    EXECUTE_CLOSE = "execute.close"
     CANCEL = "cancel"
     EXPLORE_LIST = "explore.list"
     EXPLORE_FIND = "explore.find"
@@ -567,10 +572,16 @@ class ReadResult:
     rows: list[list[Any]]
     """Each row as a list of values; a value may be a :class:`LobPlaceholder` or a
     :class:`SpecialFloat`."""
-    rows_total: int
-    """Total number of rows matching the query (may exceed len(rows) when the driver applies a default limit)."""
+    rows_total: int | None
+    """Total number of rows matching the query (may exceed len(rows) when the
+    driver applies a default limit); None when unknown, as it is for a result
+    still being read from ``source``."""
     messages: list[ExecuteMessage] = field(default_factory=list)
     """Out-of-band messages the statement produced, in emission order."""
+    source: "RowSource | None" = field(default=None, compare=False, repr=False)
+    """The open result the rows are still to be read from, a page at a time
+    (see :class:`~grannos.drivers.base.RowSource`); ``rows`` is then empty.
+    None when ``rows`` holds the whole result."""
 
 
 @dataclass
@@ -764,14 +775,39 @@ class ExecuteReadResult:
     rows: list[list[Any]]
     """Each row as a list of values; a value may be a :class:`LobPlaceholder` or a
     :class:`SpecialFloat`."""
-    rows_total: int
+    rows_total: int | None
     """Total rows matching the query, which may exceed ``len(rows)`` when the
-    driver applied a default limit."""
+    driver applied a default limit or more pages remain; null when unknown
+    (a paged result whose end has not been read yet)."""
     duration_ms: float
     """Wall-clock execution time in milliseconds, measured server-side."""
     messages: list[ExecuteMessage] = field(default_factory=list)
     """Out-of-band messages the statement produced, in emission order. Empty for
     drivers and statements that produce none."""
+    result_id: str | None = None
+    """Handle for ``execute.fetch``/``execute.close`` while ``has_more``; null
+    once the whole result has been sent. Added in protocol ``1.5``."""
+    has_more: bool = False
+    """Whether rows remain past ``rows`` — only ever true when the request gave
+    a ``page_size``. Added in protocol ``1.5``."""
+
+
+@dataclass
+class ExecuteFetchResult:
+    """Result of ``execute.fetch``: the next page of an open result."""
+
+    columns: list[str]
+    """The result's columns so far. It extends the list sent before — never
+    reorders or drops a name — when a document result's later rows bring
+    fields the earlier ones lacked; earlier rows then read as null there."""
+    rows: list[list[Any]]
+    """The next rows, each as long as ``columns``."""
+    has_more: bool
+    """Whether rows remain; once false the server has closed the result."""
+    duration_ms: float
+    """Wall-clock time of the fetch in milliseconds, measured server-side."""
+    rows_total: int | None = None
+    """Total rows matching the query when known, as in :class:`ExecuteReadResult`."""
 
 
 @dataclass
@@ -890,6 +926,7 @@ MethodResult = (
     | ExecuteReadResult
     | ExecuteWriteResult
     | ExecuteHistogramResult
+    | ExecuteFetchResult
     | ExploreListResult
     | ExploreFindResult
     | ExploreSymbolsResult
