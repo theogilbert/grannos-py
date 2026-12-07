@@ -9,11 +9,13 @@ from typing import Any
 import oracledb
 from oracledb import AsyncConnection
 
+from ...explore_symbols import make_symbol
 from ...protocol import (
     DescribeResult,
     EntityDescription,
     ExecuteMessage,
     ExploreItem,
+    ExploreSymbol,
     FieldDescription,
     IndexDescription,
     MessageLevel,
@@ -45,6 +47,8 @@ from .load import (
 )
 from .meta import OracleMeta
 from .queries import (
+    fetch_all_column_names,
+    fetch_all_tables_and_views,
     MAX_DBMS_OUTPUT_LINES,
     ColumnDetail,
     _exec,
@@ -549,6 +553,32 @@ class OracleDriver(OracleMeta, BaseDriver):
             _maybe_raise_connection_lost(exc)
             _maybe_raise_decode_error(exc)
             raise
+
+    async def explore_symbols(self) -> list[ExploreSymbol]:
+        """List every table and view, then every column, in two dictionary
+        queries over the schemas the root listing shows."""
+        try:
+            entities = await fetch_all_tables_and_views(
+                self._conn, self._has_oracle_maintained
+            )
+            columns = await fetch_all_column_names(
+                self._conn, self._has_oracle_maintained
+            )
+        except Exception as exc:
+            _maybe_raise_connection_lost(exc)
+            _maybe_raise_decode_error(exc)
+            raise
+        objects = {(owner, name) for owner, name, _ in entities}
+        return [
+            make_symbol(
+                self.FIND_PATHS, NodeType.VIEW if is_view else NodeType.TABLE, [o, t]
+            )
+            for o, t, is_view in entities
+        ] + [
+            make_symbol(self.FIND_PATHS, NodeType.COLUMN, [o, t, "columns", c])
+            for o, t, c in columns
+            if (o, t) in objects
+        ]
 
     async def _explore_find(
         self, node_type: str, name: str, scopes: list[SearchScope]

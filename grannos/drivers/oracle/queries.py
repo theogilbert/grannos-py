@@ -389,6 +389,42 @@ async def fetch_index_names_and_types(
 # selects — a find must never resolve to a path the object tree does not hold.
 
 
+async def fetch_all_tables_and_views(
+    conn: AsyncConnection, has_oracle_maintained: bool
+) -> list[tuple[str, str, bool]]:
+    """Return (owner, name, is_view) for every table and view in the schemas
+    :func:`fetch_schemas` lists, for the symbol index — the same two views
+    :func:`fetch_tables_and_views` lists from. Uncached: the caller caches the
+    index whole."""
+    cur = conn.cursor()
+    await _exec(
+        cur,
+        "SELECT OWNER, TABLE_NAME, 0 FROM ALL_TABLES"
+        f" WHERE 1 = 1{_owner_filter('OWNER', has_oracle_maintained)}"
+        " UNION ALL SELECT OWNER, VIEW_NAME, 1 FROM ALL_VIEWS"
+        f" WHERE 1 = 1{_owner_filter('OWNER', has_oracle_maintained)}"
+        " ORDER BY 1, 2",
+    )
+    return [(r[0], r[1], bool(r[2])) for r in await cur.fetchall()]
+
+
+async def fetch_all_column_names(
+    conn: AsyncConnection, has_oracle_maintained: bool
+) -> list[tuple[str, str, str]]:
+    """Return (owner, table, column) for every column in the schemas
+    :func:`fetch_schemas` lists, in column order. ``ALL_TAB_COLUMNS`` also
+    covers clusters, which the caller drops by keeping only the tables and
+    views :func:`fetch_all_tables_and_views` returns."""
+    cur = conn.cursor()
+    await _exec(
+        cur,
+        "SELECT OWNER, TABLE_NAME, COLUMN_NAME FROM ALL_TAB_COLUMNS"
+        f" WHERE 1 = 1{_owner_filter('OWNER', has_oracle_maintained)}"
+        " ORDER BY OWNER, TABLE_NAME, COLUMN_ID",
+    )
+    return [(r[0], r[1], r[2]) for r in await cur.fetchall()]
+
+
 def _owner_filter(column: str, has_oracle_maintained: bool) -> str:
     """Return an AND-predicate restricting *column* to the non-system schemas
     :func:`fetch_schemas` lists, expressed as a subquery so the two cannot drift

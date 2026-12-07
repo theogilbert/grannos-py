@@ -1456,3 +1456,44 @@ class TestLoad:
         rows = await driver.execute(f"SELECT COUNT(*) FROM {schema}.{table}")
         assert isinstance(rows, ReadResult)
         assert rows.rows == [[0]]
+
+
+class TestExploreSymbols:
+    async def test_lists_a_table_and_a_view_before_their_columns(
+        self, driver: OracleDriver, schema: str, table: str
+    ) -> None:
+        view = "V" + table[1:]
+        await driver.execute(
+            f"CREATE TABLE {schema}.{table} (ID NUMBER, NAME VARCHAR2(10))", []
+        )
+        await driver.execute(
+            f"CREATE VIEW {schema}.{view} AS SELECT NAME FROM {schema}.{table}", []
+        )
+        try:
+            symbols = await driver.explore_symbols()
+        finally:
+            await driver.execute(f"DROP VIEW {schema}.{view}", [])
+        mine = [
+            (s.name, s.type, s.path)
+            for s in symbols
+            if s.path[0] == schema and s.path[1] in (table, view)
+        ]
+        assert mine == [
+            (f"{schema}.{table}", NodeType.TABLE, [schema, table]),
+            (f"{schema}.{view}", NodeType.VIEW, [schema, view]),
+            (f"{schema}.{table}.ID", NodeType.COLUMN, [schema, table, "columns", "ID"]),
+            (
+                f"{schema}.{table}.NAME",
+                NodeType.COLUMN,
+                [schema, table, "columns", "NAME"],
+            ),
+            (
+                f"{schema}.{view}.NAME",
+                NodeType.COLUMN,
+                [schema, view, "columns", "NAME"],
+            ),
+        ]
+
+    async def test_leaves_out_system_schemas(self, driver: OracleDriver) -> None:
+        symbols = await driver.explore_symbols()
+        assert not [s for s in symbols if s.path[0] in ("SYS", "SYSTEM")]
