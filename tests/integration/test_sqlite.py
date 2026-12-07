@@ -5,9 +5,7 @@ from collections.abc import AsyncGenerator
 
 import pytest
 
-from grannos.drivers.base import read_all
-
-from grannos.drivers.base import DriverSettings
+from grannos.drivers.base import DriverSettings, read_all
 from grannos.drivers.sqlite.driver import SQLiteDriver
 from grannos.explore_cache import CachingDriver, ConnectionCache
 from grannos.protocol import (

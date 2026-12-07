@@ -4,9 +4,7 @@ from collections.abc import AsyncGenerator
 
 import pytest
 
-from grannos.drivers.base import read_all
-
-from grannos.drivers.base import DriverSettings
+from grannos.drivers.base import DriverSettings, read_all
 from grannos.drivers.duckdb.driver import DuckDBDriver
 from grannos.protocol import (
     EntityDescription,
