@@ -15,6 +15,7 @@ from .drivers.base import (
     DriverSettings,
     ListRowSource,
     RowSource,
+    read_all,
 )
 from .explore_cache import CachingDriver, ConnectionCache, cache_file
 from .protocol import (
@@ -50,9 +51,6 @@ RESULT_IDLE_TIMEOUT = 300.0
 """Seconds an open result may go unread before the server closes it. Shorter
 than the server-side expiry of a Mongo cursor (10 minutes), and the keep-alive
 of an Elasticsearch point in time is set to outlast it."""
-
-DRAIN_CHUNK = 1000
-"""Rows read per pull when a client asks for a whole result (no ``page_size``)."""
 
 
 class OpenResult:
@@ -377,6 +375,9 @@ class Dispatcher:
 
         async def run() -> ExecuteReadResult | ExecuteWriteResult:
             result = await conn.driver.execute(query, binds)
+            if page_size is None:
+                # A client that does not page gets the whole result.
+                result = await read_all(result)
             if isinstance(result, WriteResult):
                 return ExecuteWriteResult(
                     rows_affected=result.rows_affected,
@@ -394,15 +395,15 @@ class Dispatcher:
                     duration_ms=0.0,
                     messages=result.messages,
                 )
+            assert page_size is not None
             try:
-                rows, more = await _first_page(source, page_size)
+                rows, more = await source.fetch(page_size)
                 messages = result.messages + await source.messages()
             except BaseException:
                 await source.close()
                 raise
             result_id = None
             if more:
-                assert page_size is not None
                 result_id = conn.open_result(source, page_size, len(rows)).id
             else:
                 await source.close()
@@ -676,26 +677,6 @@ def _parse_buckets(raw: Any) -> int:
     if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
         raise DispatchError(f"buckets must be a positive integer, got {raw!r}")
     return min(raw, MAX_HISTOGRAM_BUCKETS)
-
-
-async def _first_page(
-    source: RowSource, page_size: int | None
-) -> tuple[list[list[Any]], bool]:
-    """Read the first page of `source`, or all of it when `page_size` is None.
-
-    Returns:
-        The rows and whether more remain.
-    """
-    if page_size is not None:
-        return await source.fetch(page_size)
-    rows: list[list[Any]] = []
-    more = True
-    while more:
-        chunk, more = await source.fetch(DRAIN_CHUNK)
-        rows.extend(chunk)
-    # Rows read early were padded to the columns known then.
-    width = len(source.columns)
-    return [r + [None] * (width - len(r)) if len(r) < width else r for r in rows], False
 
 
 def _parse_count(raw: Any, name: str) -> int | None:

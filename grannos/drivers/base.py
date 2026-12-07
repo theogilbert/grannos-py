@@ -337,6 +337,37 @@ class CallRowSource(RowSource):
             await self._release_fn()
 
 
+async def read_all(result: ReadResult | WriteResult) -> ReadResult | WriteResult:
+    """Read a result's :class:`RowSource` to the end into its ``rows``, and close it.
+
+    For callers that want a whole result at once rather than a page at a time.
+    A result with no source, or a WriteResult, is returned as it is.
+    """
+    if not isinstance(result, ReadResult) or result.source is None:
+        return result
+    source = result.source
+    rows: list[list[Any]] = []
+    try:
+        more = True
+        while more:
+            chunk, more = await source.fetch(READ_ALL_CHUNK)
+            rows.extend(chunk)
+        messages = result.messages + await source.messages()
+    finally:
+        await source.close()
+    # Rows read early were padded to the columns known then.
+    width = len(source.columns)
+    rows = [r + [None] * (width - len(r)) if len(r) < width else r for r in rows]
+    total = source.rows_total if source.rows_total is not None else len(rows)
+    return ReadResult(
+        columns=list(source.columns), rows=rows, rows_total=total, messages=messages
+    )
+
+
+READ_ALL_CHUNK = 1000
+"""Rows :func:`read_all` reads per fetch."""
+
+
 @dataclass(frozen=True)
 class DriverSettings:
     """Server-level configuration injected into every driver on connect."""
