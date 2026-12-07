@@ -80,3 +80,15 @@ def _blank(out: list[str], start: int, end: int) -> None:
     for k in range(start, end):
         if out[k] != "\n":
             out[k] = " "
+
+
+def first_word(code: str) -> str:
+    """The first word of *code*, lower-cased — its leading keyword once
+    :func:`blank_comments` has blanked the comments ahead of it. Empty if
+    *code* is blank."""
+    words = code.split(None, 1)
+    if not words:
+        return ""
+    word = words[0]
+    end = next((i for i, c in enumerate(word) if not (c.isalnum() or c == "_")), None)
+    return word[:end].lower()

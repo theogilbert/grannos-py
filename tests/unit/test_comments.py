@@ -1,4 +1,4 @@
-from grannos.drivers.comments import blank_comments
+from grannos.drivers.comments import blank_comments, first_word
 
 
 def _sql(query: str) -> str:
@@ -46,3 +46,14 @@ class TestBlankComments:
 
         assert lucene("a--b") == "a--b"
         assert lucene("(--x\na)") == "(   \na)"
+
+
+class TestFirstWord:
+    def test_returns_the_leading_keyword_lower_cased(self) -> None:
+        assert first_word("  SELECT * FROM t") == "select"
+
+    def test_stops_at_punctuation(self) -> None:
+        assert first_word("select(1)") == "select"
+
+    def test_returns_empty_for_blank_code(self) -> None:
+        assert first_word("   \n") == ""
