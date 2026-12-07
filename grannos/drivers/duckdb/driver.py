@@ -9,10 +9,12 @@ import duckdb
 
 from ...log import log_query
 from ...explore_find import lowered_in, prefer_exact, scope_names
+from ...explore_symbols import make_symbol
 from ...protocol import (
     DescribeResult,
     EntityDescription,
     ExploreItem,
+    ExploreSymbol,
     FieldDescription,
     IndexDescription,
     IndexKeyField,
@@ -251,6 +253,37 @@ class DuckDBDriver(DuckDBMeta, BaseDriver):
             [name, *schemas, *tables],
         ).fetchall()
         return prefer_exact([[sc, t, "columns", c] for sc, t, c in rows], name)
+
+    async def explore_symbols(self) -> list[ExploreSymbol]:
+        """List every table and view, then every column, in two catalog
+        queries over the schemas the root listing shows."""
+        return await self._run(self._symbols_sync)
+
+    def _symbols_sync(self) -> list[ExploreSymbol]:
+        where = (
+            " WHERE table_catalog = current_catalog()"
+            " AND table_schema NOT IN ('information_schema', 'pg_catalog')"
+        )
+        entities = self._sql(
+            "SELECT table_schema, table_name, table_type FROM information_schema.tables"
+            f"{where} ORDER BY table_schema, table_name"
+        ).fetchall()
+        columns = self._sql(
+            "SELECT table_schema, table_name, column_name"
+            f" FROM information_schema.columns{where}"
+            " ORDER BY table_schema, table_name, ordinal_position"
+        ).fetchall()
+        return [
+            make_symbol(
+                self.FIND_PATHS,
+                NodeType.VIEW if kind == "VIEW" else NodeType.TABLE,
+                [sc, t],
+            )
+            for sc, t, kind in entities
+        ] + [
+            make_symbol(self.FIND_PATHS, NodeType.COLUMN, [sc, t, "columns", c])
+            for sc, t, c in columns
+        ]
 
     async def explore_preview(self, path: list[str]) -> ReadResult | None:
         match path:

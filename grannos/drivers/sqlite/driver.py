@@ -7,10 +7,12 @@ from typing import Any, ClassVar, TypeVar
 
 from ...log import log_query
 from ...explore_find import lowered_in, prefer_exact, scope_names
+from ...explore_symbols import make_symbol
 from ...protocol import (
     DescribeResult,
     EntityDescription,
     ExploreItem,
+    ExploreSymbol,
     FieldDescription,
     IndexDescription,
     IndexKeyField,
@@ -216,6 +218,29 @@ class SQLiteDriver(SQLiteMeta, BaseDriver):
             [name, *tables],
         ).fetchall()
         return prefer_exact([[t, "columns", c] for t, c in rows], name)
+
+    async def explore_symbols(self) -> list[ExploreSymbol]:
+        """List every table and view, then every column, in two catalog
+        queries over the same objects the root listing shows."""
+        return await self._run(self._symbols_sync)
+
+    def _symbols_sync(self) -> list[ExploreSymbol]:
+        entities = self._sql(
+            "SELECT name, type FROM sqlite_master"
+            " WHERE type IN ('table','view') ORDER BY name"
+        ).fetchall()
+        columns = self._sql(
+            "SELECT m.name, p.name FROM sqlite_master m"
+            " JOIN pragma_table_info(m.name) p"
+            " WHERE m.type IN ('table','view') ORDER BY m.name, p.cid"
+        ).fetchall()
+        return [
+            make_symbol(self.FIND_PATHS, NodeType(kind), [name])
+            for name, kind in entities
+        ] + [
+            make_symbol(self.FIND_PATHS, NodeType.COLUMN, [t, "columns", c])
+            for t, c in columns
+        ]
 
     async def explore_preview(self, path: list[str]) -> ReadResult | None:
         match path:

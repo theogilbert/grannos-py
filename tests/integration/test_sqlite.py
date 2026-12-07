@@ -653,3 +653,19 @@ class TestCancel:
         result = await driver.execute("SELECT 1", [])
         assert isinstance(result, ReadResult)
         assert result.rows == [[1]]
+
+
+class TestExploreSymbols:
+    async def test_lists_tables_and_views_then_their_columns(
+        self, driver: SQLiteDriver
+    ) -> None:
+        await driver.execute("CREATE TABLE users (id INTEGER, name TEXT)", [])
+        await driver.execute("CREATE VIEW names AS SELECT name FROM users", [])
+        symbols = await driver.explore_symbols()
+        assert [(s.name, s.type, s.path) for s in symbols] == [
+            ("names", NodeType.VIEW, ["names"]),
+            ("users", NodeType.TABLE, ["users"]),
+            ("names.name", NodeType.COLUMN, ["names", "columns", "name"]),
+            ("users.id", NodeType.COLUMN, ["users", "columns", "id"]),
+            ("users.name", NodeType.COLUMN, ["users", "columns", "name"]),
+        ]

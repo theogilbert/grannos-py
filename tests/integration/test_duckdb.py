@@ -11,6 +11,7 @@ from grannos.protocol import (
     ExploreItem,
     FieldDescription,
     IndexDescription,
+    NodeType,
     ReadResult,
     TableReference,
     WriteResult,
@@ -553,3 +554,20 @@ class TestCancel:
         result = await driver.execute("SELECT 1", [])
         assert isinstance(result, ReadResult)
         assert result.rows == [[1]]
+
+
+class TestExploreSymbols:
+    async def test_lists_tables_and_views_then_their_columns(
+        self, driver: DuckDBDriver
+    ) -> None:
+        await driver.execute("CREATE SCHEMA app", [])
+        await driver.execute("CREATE TABLE app.users (id INTEGER, name TEXT)", [])
+        await driver.execute("CREATE VIEW main.names AS SELECT name FROM app.users", [])
+        symbols = await driver.explore_symbols()
+        assert [(s.name, s.type, s.path) for s in symbols] == [
+            ("app.users", NodeType.TABLE, ["app", "users"]),
+            ("main.names", NodeType.VIEW, ["main", "names"]),
+            ("app.users.id", NodeType.COLUMN, ["app", "users", "columns", "id"]),
+            ("app.users.name", NodeType.COLUMN, ["app", "users", "columns", "name"]),
+            ("main.names.name", NodeType.COLUMN, ["main", "names", "columns", "name"]),
+        ]
