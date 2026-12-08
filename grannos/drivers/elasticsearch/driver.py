@@ -25,12 +25,18 @@ from ...protocol import (
     ReadResult,
     WriteResult,
 )
-from ...tabular import flatten_docs
+from ...tabular import DocRowSource, flatten_docs
 from ..base import BaseDriver, ConnectionLostError, DriverError, DriverSettings
 from ..comments import blank_comments
 from .meta import DEFAULT_TIME_FIELD, ElasticsearchMeta
 
 _DEFAULT_SEARCH_SIZE = 1000
+"""Hits a search returns when it is not paged: a Dev Tools ``_search`` with no
+``size``, or a Lucene search where no point in time could be opened."""
+
+_PIT_KEEP_ALIVE = "6m"
+"""How long a paged Lucene search's point in time outlives its last page:
+past the dispatcher's RESULT_IDLE_TIMEOUT, which closes it first."""
 
 _DURATION_UNITS = {
     "ms": 0.001,
@@ -168,8 +174,7 @@ class ElasticsearchDriver(ElasticsearchMeta, BaseDriver):
     async def _execute(self, query: str) -> ReadResult:
         mode = self.params.get("query_mode", "lucene")
         if mode == "lucene":
-            query = _blank_lucene_comments(query)
-            return self._warn_missing_time_field(await self._execute_lucene(query))
+            return await self._execute_lucene(_blank_lucene_comments(query))
         elif mode == "dev_tools":
             return await self._execute_dev_tools(_blank_dev_tools_comments(query))
         elif mode == "esql":
@@ -190,31 +195,59 @@ class ElasticsearchDriver(ElasticsearchMeta, BaseDriver):
         an index that dates its documents differently. An empty result says
         nothing about the field either way and is left alone.
         """
-        field = self._time_field()
-        if result.rows and field not in result.columns:
-            result.messages.append(
-                ExecuteMessage(
-                    level=MessageLevel.WARNING,
-                    text=(
-                        f'The session time field "{field}" is not in this result. '
-                        "The time range and histogram apply to it — check "
-                        "time_field in the session settings."
-                    ),
-                )
-            )
+        if result.rows:
+            result.messages.extend(self._time_field_warnings(result.columns))
         return result
 
+    def _time_field_warnings(self, columns: list[str]) -> list[ExecuteMessage]:
+        """The warning for documents with these columns lacking the time field."""
+        field = self._time_field()
+        if field in columns:
+            return []
+        return [
+            ExecuteMessage(
+                level=MessageLevel.WARNING,
+                text=(
+                    f'The session time field "{field}" is not in this result. '
+                    "The time range and histogram apply to it — check "
+                    "time_field in the session settings."
+                ),
+            )
+        ]
+
     async def _execute_lucene(self, query: str) -> ReadResult:
+        """Search a Lucene query's hits, a page at a time.
+
+        The pages are read from a point in time with ``search_after``, so they
+        are consistent with one another and go past the 10,000 hits ``from``
+        can reach. Where no point in time can be opened (a privilege the user
+        lacks), the first ``_DEFAULT_SEARCH_SIZE`` hits are returned instead.
+        """
         kwargs, applied = self._lucene_search(query)
-        kwargs["size"] = _DEFAULT_SEARCH_SIZE
-        # Without it Elasticsearch stops counting at 10,000 hits.
-        kwargs["track_total_hits"] = True
-        if sort := self._sort_clause():
-            kwargs["sort"] = sort
+        sort = self._sort_clause()
+        if sort:
             applied.append(f"sort={json.dumps(sort)}")
         log_query(logger, f"{query} [{' '.join(applied)}]" if applied else query)
-        resp = await self._client.search(**kwargs)
-        return self._hits_to_result(resp)
+        index = kwargs.pop("index")
+        try:
+            pit = await self._client.open_point_in_time(
+                index=index, keep_alive=_PIT_KEEP_ALIVE
+            )
+        except elasticsearch.ApiError as exc:
+            logger.info(f"No point in time on {index!r} ({exc}); not paging")
+            # Without it Elasticsearch stops counting at 10,000 hits.
+            one_shot: dict[str, Any] = {
+                **kwargs,
+                "index": index,
+                "size": _DEFAULT_SEARCH_SIZE,
+            }
+            one_shot["track_total_hits"] = True
+            if sort:
+                one_shot["sort"] = sort
+            resp = await self._client.search(**one_shot)
+            return self._warn_missing_time_field(self._hits_to_result(resp))
+        source = _HitsSource(self, kwargs, sort or [], pit["id"])
+        return ReadResult(columns=[], rows=[], rows_total=None, source=source)
 
     def _lucene_search(self, query: str) -> tuple[dict[str, Any], list[str]]:
         """The `search` arguments selecting the documents a Lucene query names.
@@ -990,3 +1023,74 @@ def _esql_error(exc: elasticsearch.ApiError) -> DriverError:
             "Tools query mode instead."
         )
     return DriverError(message)
+
+
+class _HitsSource(DocRowSource):
+    """A Lucene search read a page at a time from a point in time.
+
+    Args:
+        driver: The driver that opened the point in time.
+        search: The search's query arguments (``q`` or ``query``), no index.
+        sort: The session's sort clause; ``_shard_doc`` is appended as the
+            tiebreaker ``search_after`` needs.
+        pit_id: The point in time's id.
+    """
+
+    def __init__(
+        self,
+        driver: ElasticsearchDriver,
+        search: dict[str, Any],
+        sort: list[dict[str, Any]],
+        pit_id: str,
+    ) -> None:
+        super().__init__(self._pull_hits, self._close_pit)
+        self._driver = driver
+        self._search = search
+        self._sort = [*sort, {"_shard_doc": "asc"}]
+        self._pit_id = pit_id
+        self._after: list[Any] | None = None
+        self._first = True
+
+    async def _pull_hits(self, n: int) -> list[dict[str, Any]]:
+        kwargs: dict[str, Any] = {
+            **self._search,
+            "size": n,
+            "sort": self._sort,
+            "pit": {"id": self._pit_id, "keep_alive": _PIT_KEEP_ALIVE},
+        }
+        if self._first:
+            # Without it Elasticsearch stops counting at 10,000 hits.
+            kwargs["track_total_hits"] = True
+        else:
+            kwargs["track_total_hits"] = False
+        if self._after is not None:
+            kwargs["search_after"] = self._after
+        try:
+            resp = await self._driver._client.search(**kwargs)
+        except elasticsearch.ConnectionError as exc:
+            raise ConnectionLostError(str(exc)) from exc
+        except Exception as exc:
+            raise DriverError(str(exc)) from exc
+        # A point in time's id may change from one search to the next.
+        self._pit_id = resp.get("pit_id", self._pit_id)
+        hits = resp["hits"]["hits"]
+        if self._first:
+            self._first = False
+            total = resp["hits"].get("total", len(hits))
+            self.rows_total = total["value"] if isinstance(total, dict) else int(total)
+        if hits:
+            self._after = hits[-1]["sort"]
+        return [{"_id": hit["_id"], **hit.get("_source", {})} for hit in hits]
+
+    async def _close_pit(self) -> None:
+        try:
+            await self._driver._client.close_point_in_time(id=self._pit_id)
+        except Exception as exc:
+            logger.info(f"Closing point in time failed: {exc}")
+
+    async def messages(self) -> list[ExecuteMessage]:
+        # Read after the first page: no columns means no documents, which say
+        # nothing about the time field either way.
+        if not self.columns:
+            return []
+        return self._driver._time_field_warnings(self.columns)

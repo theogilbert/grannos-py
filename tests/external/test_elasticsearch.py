@@ -17,7 +17,7 @@ import pytest
 from functools import partial
 
 from grannos.explore_find import walk_find
-from grannos.drivers.base import DriverError, DriverSettings
+from grannos.drivers.base import DriverError, DriverSettings, read_all
 from grannos.drivers.elasticsearch.driver import ElasticsearchDriver
 from grannos.protocol import (
     EntityDescription,
@@ -108,7 +108,7 @@ class TestExecute:
         await _index_docs(
             driver, [{"name": "Alice", "status": "active", "total": 10.0}]
         )
-        result = await driver.execute(f"{_INDEX} | *", [])
+        result = await read_all(await driver.execute(f"{_INDEX} | *", []))
         assert isinstance(result, ReadResult)
         assert "name" in result.columns
         assert any("Alice" in row for row in result.rows)
@@ -116,7 +116,9 @@ class TestExecute:
     async def test_returns_empty_for_no_matches(
         self, driver: ElasticsearchDriver
     ) -> None:
-        result = await driver.execute(f"{_INDEX} | status:nonexistent", [])
+        result = await read_all(
+            await driver.execute(f"{_INDEX} | status:nonexistent", [])
+        )
         assert isinstance(result, ReadResult)
         assert result.columns == []
         assert result.rows == []
@@ -129,7 +131,7 @@ class TestExecute:
                 {"name": "Bob", "status": "inactive"},
             ],
         )
-        result = await driver.execute(f"{_INDEX} | status:active", [])
+        result = await read_all(await driver.execute(f"{_INDEX} | status:active", []))
         assert isinstance(result, ReadResult)
         names = [row[result.columns.index("name")] for row in result.rows]
         assert names == ["Alice"]
@@ -148,8 +150,10 @@ class TestExecute:
                 {"name": "Bob", "status": "inactive"},
             ],
         )
-        result = await driver.execute(
-            f"-- active | only\n{_INDEX} | status:active -- not Bob\n", []
+        result = await read_all(
+            await driver.execute(
+                f"-- active | only\n{_INDEX} | status:active -- not Bob\n", []
+            )
         )
         assert isinstance(result, ReadResult)
         names = [row[result.columns.index("name")] for row in result.rows]
@@ -161,8 +165,10 @@ class TestExecuteDSL:
         self, dev_tools_driver: ElasticsearchDriver
     ) -> None:
         await _index_docs(dev_tools_driver, [{"name": "Alice", "status": "active"}])
-        result = await dev_tools_driver.execute(
-            f"GET /{_INDEX}/_search\n" + '{"query": {"match_all": {}}}', []
+        result = await read_all(
+            await dev_tools_driver.execute(
+                f"GET /{_INDEX}/_search\n" + '{"query": {"match_all": {}}}', []
+            )
         )
         assert isinstance(result, ReadResult)
         assert "name" in result.columns
@@ -177,8 +183,12 @@ class TestExecuteDSL:
                 {"name": "Bob", "status": "inactive"},
             ],
         )
-        result = await dev_tools_driver.execute(
-            f"GET /{_INDEX}/_search\n" + '{"query": {"term": {"status": "active"}}}', []
+        result = await read_all(
+            await dev_tools_driver.execute(
+                f"GET /{_INDEX}/_search\n"
+                + '{"query": {"term": {"status": "active"}}}',
+                [],
+            )
         )
         assert isinstance(result, ReadResult)
         names = [row[result.columns.index("name")] for row in result.rows]
@@ -187,7 +197,9 @@ class TestExecuteDSL:
     async def test_non_search_endpoint_returns_flat_row(
         self, dev_tools_driver: ElasticsearchDriver
     ) -> None:
-        result = await dev_tools_driver.execute(f"GET /{_INDEX}/_count", [])
+        result = await read_all(
+            await dev_tools_driver.execute(f"GET /{_INDEX}/_count", [])
+        )
         assert isinstance(result, ReadResult)
         assert "count" in result.columns
 
@@ -207,10 +219,12 @@ class TestExecuteDSL:
                 {"name": "Bob", "status": "inactive"},
             ],
         )
-        result = await dev_tools_driver.execute(
-            f"# active only\nGET /{_INDEX}/_search // search\n"
-            '{"query": /* exact */ {"term": {"status": "active"}}} # done',
-            [],
+        result = await read_all(
+            await dev_tools_driver.execute(
+                f"# active only\nGET /{_INDEX}/_search // search\n"
+                '{"query": /* exact */ {"term": {"status": "active"}}} # done',
+                [],
+            )
         )
         assert isinstance(result, ReadResult)
         names = [row[result.columns.index("name")] for row in result.rows]
@@ -222,7 +236,7 @@ class TestExecuteEsql:
         self, esql_driver: ElasticsearchDriver
     ) -> None:
         await _index_docs(esql_driver, [{"name": "Alice", "status": "active"}])
-        result = await esql_driver.execute(f"FROM {_INDEX}", [])
+        result = await read_all(await esql_driver.execute(f"FROM {_INDEX}", []))
         assert isinstance(result, ReadResult)
         assert "name" in result.columns
         names = [row[result.columns.index("name")] for row in result.rows]
@@ -236,8 +250,8 @@ class TestExecuteEsql:
                 {"name": "Bob", "status": "inactive"},
             ],
         )
-        result = await esql_driver.execute(
-            f'FROM {_INDEX} | WHERE status == "active"', []
+        result = await read_all(
+            await esql_driver.execute(f'FROM {_INDEX} | WHERE status == "active"', [])
         )
         assert isinstance(result, ReadResult)
         names = [row[result.columns.index("name")] for row in result.rows]
@@ -260,10 +274,12 @@ class TestExecuteEsql:
             ],
         )
         await esql_driver.set_session({"sort_field": "name", "sort_order": "asc"})
-        result = await esql_driver.execute(
-            f"// both\nFROM {_INDEX} // source | not a command\n"
-            '| WHERE status == "active" /* only */ | KEEP name // name only',
-            [],
+        result = await read_all(
+            await esql_driver.execute(
+                f"// both\nFROM {_INDEX} // source | not a command\n"
+                '| WHERE status == "active" /* only */ | KEEP name // name only',
+                [],
+            )
         )
         assert isinstance(result, ReadResult)
         assert result.rows == [["Alice"], ["Bob"]]
@@ -383,14 +399,14 @@ class TestSessionTimeRange:
         await driver.set_session(
             {"time_field": "created_at", "time_from": "2024-03-01T00:00:00Z"}
         )
-        result = await driver.execute(f"{_INDEX} | status:active", [])
+        result = await read_all(await driver.execute(f"{_INDEX} | status:active", []))
         assert isinstance(result, ReadResult)
         assert _names(result) == ["New"]
 
     async def test_lucene_sorts_by_field(self, driver: ElasticsearchDriver) -> None:
         await _index_docs(driver, _DATED_DOCS)
         await driver.set_session({"sort_field": "created_at", "sort_order": "desc"})
-        result = await driver.execute(f"{_INDEX} | *", [])
+        result = await read_all(await driver.execute(f"{_INDEX} | *", []))
         assert isinstance(result, ReadResult)
         assert _names(result) == ["New", "Old"]
 
@@ -405,7 +421,9 @@ class TestSessionTimeRange:
                 "sort_field": "created_at",
             }
         )
-        result = await esql_driver.execute(f"FROM {_INDEX} | LIMIT 10", [])
+        result = await read_all(
+            await esql_driver.execute(f"FROM {_INDEX} | LIMIT 10", [])
+        )
         assert isinstance(result, ReadResult)
         assert _names(result) == ["Old"]
 
@@ -510,3 +528,34 @@ class TestExploreSymbols:
         field = next(s for s in symbols if s.name == f"{_INDEX}.status")
         assert field.path == ["indices", _INDEX, "mappings", "status"]
         assert await driver.explore_describe(field.path) is not None
+
+
+class TestLucenePaging:
+    async def test_hits_are_read_a_page_at_a_time_in_sort_order(
+        self, driver: ElasticsearchDriver
+    ) -> None:
+        await _index_docs(driver, [{"name": f"n{i}", "total": i} for i in range(5)])
+        await driver.set_session({"sort_field": "total", "sort_order": "asc"})
+        result = await driver.execute(f"{_INDEX} | *", [])
+        assert isinstance(result, ReadResult)
+        assert result.source is not None
+        first, more = await result.source.fetch(2)
+        assert more
+        assert result.source.rows_total == 5
+        rest, more = await result.source.fetch(10)
+        assert not more
+        await result.source.close()
+        names = [dict(zip(result.source.columns, r))["name"] for r in first + rest]
+        assert names == [f"n{i}" for i in range(5)]
+
+    async def test_query_string_filters_the_paged_hits(
+        self, driver: ElasticsearchDriver
+    ) -> None:
+        await _index_docs(
+            driver,
+            [{"status": "open"}, {"status": "closed"}, {"status": "open"}],
+        )
+        result = await read_all(await driver.execute(f"{_INDEX} | status:open", []))
+        assert isinstance(result, ReadResult)
+        assert result.rows_total == 2
+        assert len(result.rows) == 2

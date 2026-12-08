@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import elasticsearch
@@ -9,7 +10,12 @@ import pytest
 
 from grannos.explore_cache import cache_file
 from grannos.explore_find import walk_find
-from grannos.drivers.base import ConnectionLostError, DriverError, DriverSettings
+from grannos.drivers.base import (
+    ConnectionLostError,
+    DriverError,
+    DriverSettings,
+    read_all,
+)
 from grannos.drivers.elasticsearch.driver import (
     ElasticsearchDriver,
     _bucket_step,
@@ -155,7 +161,9 @@ class TestExecuteEsql:
             }
         )
         driver = ElasticsearchDriver({"query_mode": "esql"}, client, DriverSettings())
-        result = await driver.execute('FROM orders | WHERE status == "open"', [])
+        result = await read_all(
+            await driver.execute('FROM orders | WHERE status == "open"', [])
+        )
         assert isinstance(result, ReadResult)
         assert result.columns == ["status", "total"]
         assert result.rows == [["open", 50], ["closed", 30]]
@@ -173,7 +181,7 @@ class TestExecuteEsql:
             }
         )
         driver = ElasticsearchDriver({"query_mode": "esql"}, client, DriverSettings())
-        result = await driver.execute("FROM orders | LIMIT 0", [])
+        result = await read_all(await driver.execute("FROM orders | LIMIT 0", []))
         assert isinstance(result, ReadResult)
         assert result.columns == ["status"]
         assert result.rows == []
@@ -221,8 +229,8 @@ class TestExecuteDevToolsComments:
 class TestExecuteDevToolsTotalHits:
     async def test_explicit_track_total_hits_is_kept(self) -> None:
         driver = _driver_with_response({"hits": {"hits": [{"_id": "1"}]}})
-        result = await driver.execute(
-            'GET /orders/_search\n{"track_total_hits": false}', []
+        result = await read_all(
+            await driver.execute('GET /orders/_search\n{"track_total_hits": false}', [])
         )
         _, kwargs = driver._client.perform_request.call_args  # ty: ignore[unresolved-attribute]
         assert kwargs["body"]["track_total_hits"] is False
@@ -232,11 +240,22 @@ class TestExecuteDevToolsTotalHits:
 
 
 def _lucene_driver() -> tuple[ElasticsearchDriver, MagicMock]:
+    """A Lucene driver whose search answers `client.search.return_value` for
+    the first page and no hits past it, as a point in time would."""
     client = MagicMock()
-    client.search = AsyncMock(
-        return_value={"hits": {"total": {"value": 0}, "hits": []}}
-    )
+    empty = {"hits": {"total": {"value": 0}, "hits": []}}
+
+    async def search(**kwargs: Any) -> dict:
+        return empty if "search_after" in kwargs else client.search.return_value
+
+    client.search = AsyncMock(side_effect=search, return_value=empty)
+    client.open_point_in_time = AsyncMock(return_value={"id": "pit1"})
+    client.close_point_in_time = AsyncMock()
     return ElasticsearchDriver({}, client, DriverSettings()), client
+
+
+def _first_search(client: MagicMock) -> dict:
+    return client.search.await_args_list[0].kwargs
 
 
 def _esql_driver() -> ElasticsearchDriver:
@@ -442,12 +461,16 @@ class TestMappings:
 class TestLuceneSessionSettings:
     async def test_unset_settings_leave_query_untouched(self) -> None:
         driver, client = _lucene_driver()
-        await driver.execute("orders | status:open", [])
-        assert client.search.call_args.kwargs == {
-            "index": "orders",
-            "size": 1000,
-            "track_total_hits": True,
+        await read_all(await driver.execute("orders | status:open", []))
+        client.open_point_in_time.assert_awaited_once_with(
+            index="orders", keep_alive="6m"
+        )
+        assert _first_search(client) == {
             "q": "status:open",
+            "size": 1001,
+            "sort": [{"_shard_doc": "asc"}],
+            "pit": {"id": "pit1", "keep_alive": "6m"},
+            "track_total_hits": True,
         }
 
     async def test_total_is_exact_past_ten_thousand(self) -> None:
@@ -455,8 +478,8 @@ class TestLuceneSessionSettings:
         client.search.return_value = {
             "hits": {"total": {"value": 25000, "relation": "eq"}, "hits": []}
         }
-        result = await driver.execute("orders | *", [])
-        assert client.search.call_args.kwargs["track_total_hits"] is True
+        result = await read_all(await driver.execute("orders | *", []))
+        assert _first_search(client)["track_total_hits"] is True
         assert isinstance(result, ReadResult)
         assert result.rows_total == 25000
 
@@ -465,8 +488,8 @@ class TestLuceneSessionSettings:
         await driver.set_session(
             {"time_from": "2024-01-01T00:00:00Z", "time_to": "2024-01-02T00:00:00Z"}
         )
-        await driver.execute("orders | status:open", [])
-        kwargs = client.search.call_args.kwargs
+        await read_all(await driver.execute("orders | status:open", []))
+        kwargs = _first_search(client)
         assert "q" not in kwargs
         assert kwargs["query"] == {
             "bool": {
@@ -489,30 +512,73 @@ class TestLuceneSessionSettings:
         await driver.set_session(
             {"time_field": "created_at", "time_to": "2024-01-02T00:00:00Z"}
         )
-        await driver.execute("orders | *", [])
-        assert client.search.call_args.kwargs["query"]["bool"]["filter"] == [
+        await read_all(await driver.execute("orders | *", []))
+        assert _first_search(client)["query"]["bool"]["filter"] == [
             {"range": {"created_at": {"lte": "2024-01-02T00:00:00.000Z"}}}
         ]
 
     async def test_sort_field_becomes_sort_clause(self) -> None:
         driver, client = _lucene_driver()
         await driver.set_session({"sort_field": "total", "sort_order": "asc"})
-        await driver.execute("orders | *", [])
-        kwargs = client.search.call_args.kwargs
-        assert kwargs["sort"] == [{"total": {"order": "asc"}}]
+        await read_all(await driver.execute("orders | *", []))
+        kwargs = _first_search(client)
+        assert kwargs["sort"] == [{"total": {"order": "asc"}}, {"_shard_doc": "asc"}]
         assert kwargs["q"] == "*"
 
     async def test_comments_are_blanked(self) -> None:
         driver, client = _lucene_driver()
-        await driver.execute("-- open | orders\norders | status:open -- mine\n", [])
-        kwargs = client.search.call_args.kwargs
-        assert kwargs["index"] == "orders"
-        assert kwargs["q"] == "status:open"
+        await read_all(
+            await driver.execute("-- open | orders\norders | status:open -- mine\n", [])
+        )
+        assert client.open_point_in_time.call_args.kwargs["index"] == "orders"
+        assert _first_search(client)["q"] == "status:open"
 
     async def test_double_dash_inside_a_term_is_kept(self) -> None:
         driver, client = _lucene_driver()
-        await driver.execute("orders | a--b", [])
-        assert client.search.call_args.kwargs["q"] == "a--b"
+        await read_all(await driver.execute("orders | a--b", []))
+        assert _first_search(client)["q"] == "a--b"
+
+
+class TestLucenePaging:
+    async def test_later_pages_search_after_the_last_hit(self) -> None:
+        driver, client = _lucene_driver()
+        client.search.side_effect = None
+        client.search.return_value = _hits({"n": 1}, {"n": 2}, {"n": 3})
+        result = await driver.execute("orders | *", [])
+        assert isinstance(result, ReadResult)
+        assert result.source is not None
+        rows, more = await result.source.fetch(2)
+        assert [r[1] for r in rows] == ["1", "2"]
+        assert more
+        assert result.source.rows_total == 3
+        client.search.return_value = {"hits": {"hits": []}}
+        await result.source.fetch(2)
+        second = client.search.await_args_list[1].kwargs
+        assert second["search_after"] == [2]
+        assert second["track_total_hits"] is False
+
+    async def test_closing_the_result_closes_the_point_in_time(self) -> None:
+        driver, client = _lucene_driver()
+        result = await driver.execute("orders | *", [])
+        assert isinstance(result, ReadResult)
+        assert result.source is not None
+        await result.source.close()
+        client.close_point_in_time.assert_awaited_once_with(id="pit1")
+
+    async def test_without_a_point_in_time_the_first_hits_are_returned(
+        self,
+    ) -> None:
+        driver, client = _lucene_driver()
+        client.open_point_in_time.side_effect = _api_error(
+            elasticsearch.AuthorizationException, 403
+        )
+        client.search.side_effect = None
+        client.search.return_value = _hits({"n": 1})
+        result = await driver.execute("orders | *", [])
+        assert isinstance(result, ReadResult)
+        assert result.source is None
+        assert client.search.call_args.kwargs["index"] == "orders"
+        assert client.search.call_args.kwargs["size"] == 1000
 
 
 class TestEsqlSessionSettings:
@@ -602,7 +668,10 @@ def _hits(*docs: dict) -> dict:
     return {
         "hits": {
             "total": {"value": len(docs)},
-            "hits": [{"_id": str(i), "_source": doc} for i, doc in enumerate(docs)],
+            "hits": [
+                {"_id": str(i), "_source": doc, "sort": [i]}
+                for i, doc in enumerate(docs)
+            ],
         }
     }
 
@@ -611,7 +680,7 @@ class TestMissingTimeFieldWarning:
     async def test_lucene_documents_without_the_field_are_flagged(self) -> None:
         driver, client = _lucene_driver()
         client.search.return_value = _hits({"created": "2024-01-01", "n": 1})
-        result = await driver.execute("orders | *", [])
+        result = await read_all(await driver.execute("orders | *", []))
         assert isinstance(result, ReadResult)
         assert [m.level for m in result.messages] == [MessageLevel.WARNING]
         assert '"@timestamp" is not in this result' in result.messages[0].text
@@ -621,14 +690,14 @@ class TestMissingTimeFieldWarning:
         driver, client = _lucene_driver()
         await driver.set_session({"time_field": "created_at"})
         client.search.return_value = _hits({"@timestamp": "2024-01-01"})
-        result = await driver.execute("orders | *", [])
+        result = await read_all(await driver.execute("orders | *", []))
         assert isinstance(result, ReadResult)
         assert '"created_at"' in result.messages[0].text
 
     async def test_field_present_is_silent(self) -> None:
         driver, client = _lucene_driver()
         client.search.return_value = _hits({"@timestamp": "2024-01-01", "n": 1})
-        result = await driver.execute("orders | *", [])
+        result = await read_all(await driver.execute("orders | *", []))
         assert isinstance(result, ReadResult)
         assert result.messages == []
 
@@ -636,13 +705,13 @@ class TestMissingTimeFieldWarning:
         driver, client = _lucene_driver()
         await driver.set_session({"time_field": "event.created"})
         client.search.return_value = _hits({"event": {"created": "2024-01-01"}})
-        result = await driver.execute("orders | *", [])
+        result = await read_all(await driver.execute("orders | *", []))
         assert isinstance(result, ReadResult)
         assert result.messages == []
 
     async def test_empty_result_is_silent(self) -> None:
         driver, _ = _lucene_driver()
-        result = await driver.execute("orders | *", [])
+        result = await read_all(await driver.execute("orders | *", []))
         assert isinstance(result, ReadResult)
         assert result.messages == []
 
@@ -652,7 +721,7 @@ class TestMissingTimeFieldWarning:
             return_value={"columns": [{"name": "status"}], "values": [["open"]]}
         )
         driver = ElasticsearchDriver({"query_mode": "esql"}, client, DriverSettings())
-        result = await driver.execute("FROM orders | KEEP status", [])
+        result = await read_all(await driver.execute("FROM orders | KEEP status", []))
         assert isinstance(result, ReadResult)
         assert [m.level for m in result.messages] == [MessageLevel.WARNING]
 
@@ -662,7 +731,9 @@ class TestMissingTimeFieldWarning:
             return_value={"columns": [{"name": "n"}], "values": [[3]]}
         )
         driver = ElasticsearchDriver({"query_mode": "esql"}, client, DriverSettings())
-        result = await driver.execute("FROM orders | STATS n = COUNT(*)", [])
+        result = await read_all(
+            await driver.execute("FROM orders | STATS n = COUNT(*)", [])
+        )
         assert isinstance(result, ReadResult)
         assert result.messages == []
 
@@ -675,7 +746,7 @@ class TestMissingTimeFieldWarning:
                 }
             }
         )
-        result = await driver.execute("GET /orders/_search", [])
+        result = await read_all(await driver.execute("GET /orders/_search", []))
         assert isinstance(result, ReadResult)
         assert result.messages == []
 
