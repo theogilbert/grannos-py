@@ -5,7 +5,8 @@ import fnmatch
 import logging
 import re
 import shlex
-from collections.abc import Callable
+import itertools
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
@@ -27,6 +28,7 @@ from ...protocol import (
 )
 from ..base import (
     BaseDriver,
+    CallRowSource,
     ConnectionLostError,
     DriverError,
     DriverSettings,
@@ -151,11 +153,16 @@ class S3Driver(S3Meta, BaseDriver):
                 rows_total=len(rows),
             )
         bucket, prefix = _parse_s3_uri(positional[0])
-        rows = await self._run(self._ls_sync, bucket, prefix, recursive, pattern)
+        # A listing request per 1000 keys, sent only as the pages are read.
+        rows = self._ls_rows(bucket, prefix, recursive, pattern)
         return ReadResult(
             columns=["key", "size", "last_modified", "storage_class", "etag"],
-            rows=rows,
-            rows_total=len(rows),
+            rows=[],
+            rows_total=None,
+            source=CallRowSource(
+                ["key", "size", "last_modified", "storage_class", "etag"],
+                lambda n: self._run(lambda: list(itertools.islice(rows, n))),
+            ),
         )
 
     async def _cmd_transfer(self, args: list[str], delete_source: bool) -> WriteResult:
@@ -425,10 +432,10 @@ class S3Driver(S3Meta, BaseDriver):
             (b["Name"], _iso(b.get("CreationDate"))) for b in resp.get("Buckets", [])
         ]
 
-    def _ls_sync(
+    def _ls_rows(
         self, bucket: str, prefix: str, recursive: bool, pattern: str | None
-    ) -> list[list[Any]]:
-        rows: list[list[Any]] = []
+    ) -> Iterator[list[Any]]:
+        """The rows of an ``ls``, listing a page of keys whenever more are read."""
         kwargs: dict[str, Any] = {"Bucket": bucket, "Prefix": prefix}
         if not recursive:
             kwargs["Delimiter"] = "/"
@@ -437,20 +444,17 @@ class S3Driver(S3Meta, BaseDriver):
                 key = cp["Prefix"]
                 if pattern and not fnmatch.fnmatch(key, pattern):
                     continue
-                rows.append([key, None, None, None, None])
+                yield [key, None, None, None, None]
             for obj in page.get("Contents", []):
                 if pattern and not fnmatch.fnmatch(obj["Key"], pattern):
                     continue
-                rows.append(
-                    [
-                        obj["Key"],
-                        obj.get("Size"),
-                        _iso(obj.get("LastModified")),
-                        obj.get("StorageClass") or "STANDARD",
-                        obj.get("ETag"),
-                    ]
-                )
-        return rows
+                yield [
+                    obj["Key"],
+                    obj.get("Size"),
+                    _iso(obj.get("LastModified")),
+                    obj.get("StorageClass") or "STANDARD",
+                    obj.get("ETag"),
+                ]
 
     def _match_keys_sync(
         self, bucket: str, prefix: str, opts: "_TransferOpts"

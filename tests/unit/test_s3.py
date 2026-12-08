@@ -16,6 +16,7 @@ from grannos.drivers.base import (
     ConnectionLostError,
     DriverError,
     DriverSettings,
+    read_all,
     run_blocking,
 )
 from grannos.drivers.s3.driver import (
@@ -275,7 +276,7 @@ class TestExecuteLs:
             ]
         }
         driver = _make_driver(client)
-        result = await driver.execute("ls", [])
+        result = await read_all(await driver.execute("ls", []))
         assert isinstance(result, ReadResult)
         assert result.rows == [["b1", None, "2024-01-01T00:00:00+00:00", None, None]]
         assert result.columns == [
@@ -290,7 +291,9 @@ class TestExecuteLs:
         client = MagicMock()
         client.list_buckets.return_value = {"Buckets": []}
         driver = _make_driver(client)
-        result = await driver.execute("# every bucket\nls # none filtered", [])
+        result = await read_all(
+            await driver.execute("# every bucket\nls # none filtered", [])
+        )
         assert isinstance(result, ReadResult)
         client.list_buckets.assert_called_once()
 
@@ -311,7 +314,7 @@ class TestExecuteLs:
             }
         )
         driver = _make_driver(client)
-        result = await driver.execute("ls s3://my-bucket", [])
+        result = await read_all(await driver.execute("ls s3://my-bucket", []))
         assert isinstance(result, ReadResult)
         assert result.rows == [
             ["a.log", 42, "2024-01-01T00:00:00+00:00", "STANDARD", '"x"']
@@ -329,9 +332,32 @@ class TestExecuteLs:
             }
         )
         driver = _make_driver(client)
-        result = await driver.execute("ls s3://my-bucket --pattern *.log", [])
+        result = await read_all(
+            await driver.execute("ls s3://my-bucket --pattern *.log", [])
+        )
         assert isinstance(result, ReadResult)
         assert [r[0] for r in result.rows] == ["a.log"]
+
+
+class TestExecuteLsPaging:
+    async def test_ls_lists_only_the_pages_it_reads(self) -> None:
+        pages_listed: list[int] = []
+
+        def pages():
+            for i in range(3):
+                pages_listed.append(i)
+                yield {"Contents": [{"Key": f"k{i}-{j}"} for j in range(2)]}
+
+        client = MagicMock()
+        client.get_paginator.return_value.paginate.return_value = pages()
+        driver = _make_driver(client)
+        result = await driver.execute("ls s3://my-bucket", [])
+        assert isinstance(result, ReadResult)
+        assert result.source is not None
+        rows, more = await result.source.fetch(2)
+        assert [r[0] for r in rows] == ["k0-0", "k0-1"]
+        assert more
+        assert pages_listed == [0, 1]
 
 
 class TestExecuteTransfer:
@@ -340,7 +366,9 @@ class TestExecuteTransfer:
         f.write_text("hi")
         client = MagicMock()
         driver = _make_driver(client)
-        result = await driver.execute(f"cp {f} s3://my-bucket/uploaded.txt", [])
+        result = await read_all(
+            await driver.execute(f"cp {f} s3://my-bucket/uploaded.txt", [])
+        )
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 1
         client.upload_file.assert_called_once_with(str(f), "my-bucket", "uploaded.txt")
@@ -349,7 +377,9 @@ class TestExecuteTransfer:
         dst = tmp_path / "out.txt"
         client = MagicMock()
         driver = _make_driver(client)
-        result = await driver.execute(f"cp s3://my-bucket/a.txt {dst}", [])
+        result = await read_all(
+            await driver.execute(f"cp s3://my-bucket/a.txt {dst}", [])
+        )
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 1
         client.download_file.assert_called_once_with("my-bucket", "a.txt", str(dst))
@@ -357,8 +387,8 @@ class TestExecuteTransfer:
     async def test_cp_bucket_to_bucket_uses_server_side_copy(self) -> None:
         client = MagicMock()
         driver = _make_driver(client)
-        result = await driver.execute(
-            "cp s3://bucket-a/key.txt s3://bucket-b/key.txt", []
+        result = await read_all(
+            await driver.execute("cp s3://bucket-a/key.txt s3://bucket-b/key.txt", [])
         )
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 1
@@ -379,7 +409,9 @@ class TestExecuteTransfer:
         dst = tmp_path / "out.txt"
         client = MagicMock()
         driver = _make_driver(client)
-        result = await driver.execute(f"mv s3://my-bucket/a.txt {dst}", [])
+        result = await read_all(
+            await driver.execute(f"mv s3://my-bucket/a.txt {dst}", [])
+        )
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 1
         client.download_file.assert_called_once_with("my-bucket", "a.txt", str(dst))
@@ -400,7 +432,7 @@ class TestExecuteRm:
     async def test_rm_single_object(self) -> None:
         client = MagicMock()
         driver = _make_driver(client)
-        result = await driver.execute("rm s3://my-bucket/a.txt", [])
+        result = await read_all(await driver.execute("rm s3://my-bucket/a.txt", []))
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 1
         client.delete_objects.assert_called_once_with(
@@ -413,7 +445,9 @@ class TestExecuteRm:
             {"Contents": [{"Key": "logs/a.log"}, {"Key": "logs/b.log"}]}
         )
         driver = _make_driver(client)
-        result = await driver.execute("rm s3://my-bucket/logs --recursive", [])
+        result = await read_all(
+            await driver.execute("rm s3://my-bucket/logs --recursive", [])
+        )
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 2
 
@@ -423,8 +457,8 @@ class TestExecutePresign:
         client = MagicMock()
         client.generate_presigned_url.return_value = "https://example.com/signed"
         driver = _make_driver(client)
-        result = await driver.execute(
-            "presign s3://my-bucket/a.txt --expires-in 60", []
+        result = await read_all(
+            await driver.execute("presign s3://my-bucket/a.txt --expires-in 60", [])
         )
         assert isinstance(result, ReadResult)
         assert result.rows == [["https://example.com/signed"]]
