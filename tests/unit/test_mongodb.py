@@ -10,7 +10,12 @@ import pymongo.errors
 import pytest
 from bson import Binary, ObjectId, json_util
 
-from grannos.drivers.base import ConnectionLostError, DriverError, DriverSettings
+from grannos.drivers.base import (
+    ConnectionLostError,
+    DriverError,
+    DriverSettings,
+    read_all,
+)
 from grannos.drivers.mongodb.driver import (
     MongoDriver,
     _gridfs_buckets,
@@ -36,6 +41,7 @@ def _closed_client() -> MagicMock:
     """A client mock raising InvalidOperation, as pymongo does once closed by the idle timer."""
     cursor = MagicMock()
     cursor.to_list = AsyncMock(side_effect=_CLOSED_EXC)
+    cursor.close = AsyncMock()
     col = MagicMock()
     col.find.return_value.limit.return_value = cursor
     col.insert_one = AsyncMock(side_effect=_CLOSED_EXC)
@@ -322,24 +328,30 @@ class TestFindGridfs:
         client = MagicMock()
         cursor = MagicMock()
         file_id = ObjectId()
+        cursor.close = AsyncMock()
         cursor.to_list = AsyncMock(
-            return_value=[
-                {
-                    "_id": file_id,
-                    "filename": "report.pdf",
-                    "length": 4096,
-                    "uploadDate": datetime(2026, 1, 1),
-                    "contentType": "application/pdf",
-                    "metadata": {"owner": "alice"},
-                }
+            side_effect=[
+                [
+                    {
+                        "_id": file_id,
+                        "filename": "report.pdf",
+                        "length": 4096,
+                        "uploadDate": datetime(2026, 1, 1),
+                        "contentType": "application/pdf",
+                        "metadata": {"owner": "alice"},
+                    }
+                ],
+                [],
             ]
         )
         db = client["mydb"]
         db.name = "mydb"
         db["fs.files"].find.return_value.limit.return_value.sort.return_value = cursor
         driver = _make_driver(client)
-        result = await driver.execute(
-            '{"find": "gridfs.fs", "db": "mydb", "filter": {}, "limit": 50}', []
+        result = await read_all(
+            await driver.execute(
+                '{"find": "gridfs.fs", "db": "mydb", "filter": {}, "limit": 50}', []
+            )
         )
         assert isinstance(result, ReadResult)
         assert "_id" in result.columns
@@ -369,16 +381,20 @@ class TestExplorePreviewGridfs:
         client = MagicMock()
         cursor = MagicMock()
         file_id = ObjectId()
+        cursor.close = AsyncMock()
         cursor.to_list = AsyncMock(
-            return_value=[
-                {
-                    "_id": file_id,
-                    "filename": "report.pdf",
-                    "length": 4096,
-                    "uploadDate": datetime(2026, 1, 1),
-                    "contentType": "application/pdf",
-                    "metadata": {"owner": "alice"},
-                }
+            side_effect=[
+                [
+                    {
+                        "_id": file_id,
+                        "filename": "report.pdf",
+                        "length": 4096,
+                        "uploadDate": datetime(2026, 1, 1),
+                        "contentType": "application/pdf",
+                        "metadata": {"owner": "alice"},
+                    }
+                ],
+                [],
             ]
         )
         db = client["mydb"]

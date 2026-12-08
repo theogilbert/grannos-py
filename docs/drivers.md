@@ -483,8 +483,8 @@ The driver declares the `mongo` language (grannos.nvim's `mongo` filetype,
 {"find": "orders", "db": "mydb", "filter": {"status": "open"}, "sort": {"createdAt": -1}, "limit": 100}
 ```
 
-`filter`, `sort`, `projection`, `skip`, and `limit` are all optional. `find`
-defaults to a limit of 1000 rows when `"limit"` is omitted. `findOne` takes the
+`filter`, `sort`, `projection`, `skip`, and `limit` are all optional. Without
+a `"limit"`, `find` has none: its rows are read a page at a time. `findOne` takes the
 same keys bar `skip`/`limit`, and returns the first match.
 
 ```json

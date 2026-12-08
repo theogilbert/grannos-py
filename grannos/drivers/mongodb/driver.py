@@ -28,12 +28,17 @@ from ...protocol import (
     RecordField,
     WriteResult,
 )
-from ...tabular import flatten_docs
-from ..base import BaseDriver, ConnectionLostError, DriverError, DriverSettings
+from ...tabular import DocRowSource, flatten_docs
+from ..base import (
+    BaseDriver,
+    ConnectionLostError,
+    DriverError,
+    DriverSettings,
+    read_all,
+)
 from ..comments import blank_comments
 from .meta import MongoMeta
 
-_DEFAULT_FIND_LIMIT = 1000
 _GRIDFS_PREFIX = "gridfs."
 """Collection-name prefix that routes a find to a GridFS bucket's file
 metadata instead of a real collection — e.g. `"gridfs.fs"` for the default
@@ -222,7 +227,7 @@ class MongoDriver(MongoMeta, BaseDriver):
         projection = cmd.pop("projection", None)
         sort = cmd.pop("sort", None)
         skip = cmd.pop("skip", 0)
-        limit = cmd.pop("limit", _DEFAULT_FIND_LIMIT)
+        limit = cmd.pop("limit", 0)  # 0: no limit — the rows are read in pages
         if collection_name.startswith(_GRIDFS_PREFIX):
             bucket = collection_name[len(_GRIDFS_PREFIX) :]
             return await self._find_gridfs(db, bucket, filter_, sort, limit, skip)
@@ -231,7 +236,7 @@ class MongoDriver(MongoMeta, BaseDriver):
             cursor = cursor.skip(skip)
         if sort:
             cursor = cursor.sort(list(sort.items()))
-        return _docs_to_result(self._register_lob, await cursor.to_list())
+        return self._cursor_result(cursor)
 
     async def _find_one(self, db: Any, cmd: dict[str, Any]) -> ReadResult:
         _check_keys(cmd, _Op.FIND_ONE, {"filter", "projection", "sort"})
@@ -242,7 +247,7 @@ class MongoDriver(MongoMeta, BaseDriver):
     async def _aggregate(self, db: Any, cmd: dict[str, Any]) -> ReadResult:
         col = _collection(db, cmd.pop(_Op.AGGREGATE), _Op.AGGREGATE)
         cursor = await col.aggregate(cmd.pop("pipeline", []))
-        return _docs_to_result(self._register_lob, await cursor.to_list())
+        return self._cursor_result(cursor)
 
     async def _count_documents(self, db: Any, cmd: dict[str, Any]) -> ReadResult:
         op = _Op.COUNT_DOCUMENTS if _Op.COUNT_DOCUMENTS in cmd else _Op.COUNT
@@ -294,9 +299,43 @@ class MongoDriver(MongoMeta, BaseDriver):
         cursor = (
             cursor.sort(list(sort.items())) if sort else cursor.sort([("filename", 1)])
         )
-        docs = await cursor.to_list()
-        rows = [_gridfs_file_row(db.name, bucket, doc) for doc in docs]
-        return _docs_to_result(self._register_lob, rows)
+        return self._cursor_result(
+            cursor, lambda doc: _gridfs_file_row(db.name, bucket, doc)
+        )
+
+    def _cursor_result(
+        self,
+        cursor: Any,
+        to_row: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    ) -> ReadResult:
+        """A result read from `cursor` a page at a time (a ``getMore`` per page
+        once the first batch is used up), the cursor kept open until closed.
+
+        Args:
+            cursor: An open find or aggregate cursor.
+            to_row: Turns each document into the row's fields; None to show
+                documents as they are.
+        """
+
+        async def pull(n: int) -> list[dict[str, Any]]:
+            try:
+                docs = await cursor.to_list(n)
+            except Exception as exc:
+                _maybe_raise_connection_lost(exc)
+                raise DriverError(str(exc)) from exc
+            if to_row is not None:
+                docs = [to_row(doc) for doc in docs]
+            return [
+                {k: _serialize(self._register_lob, v) for k, v in doc.items()}
+                for doc in docs
+            ]
+
+        return ReadResult(
+            columns=[],
+            rows=[],
+            rows_total=None,
+            source=DocRowSource(pull, cursor.close),
+        )
 
     async def _insert_one(self, db: Any, cmd: dict[str, Any]) -> WriteResult:
         col = db[cmd.pop(_Op.INSERT_ONE)]
@@ -501,6 +540,13 @@ class MongoDriver(MongoMeta, BaseDriver):
             raise
 
     async def _explore_preview(self, path: list[str]) -> ReadResult | None:
+        result = await self._preview_result(path)
+        if result is None:
+            return None
+        whole = await read_all(result)
+        return whole if isinstance(whole, ReadResult) else None
+
+    async def _preview_result(self, path: list[str]) -> ReadResult | None:
         match path:
             case [db_name, collection_name]:
                 db = self._client[db_name]
