@@ -35,6 +35,8 @@ from ..base import (
     find_reference,
     group_references_by_column,
     group_references_by_ref_column,
+    read_all,
+    RowSource,
 )
 from ..comments import blank_comments
 from .load import (
@@ -212,6 +214,8 @@ class OracleDriver(OracleMeta, BaseDriver):
 
         try:
             cur = self._conn.cursor()
+            # Nothing is fetched until a page is asked for (see _CursorSource).
+            cur.prefetchrows = 0
             await _exec(cur, query, binds, private=True)
             prop = _alter_session_property(query)
             if prop is not None:
@@ -227,22 +231,9 @@ class OracleDriver(OracleMeta, BaseDriver):
                 )
             if cur.description is not None:
                 columns = [d[0] for d in cur.description]
-                # Render each row's LOBs as it's fetched rather than after a
-                # bulk fetchall(): a LOB locator is only valid until the
-                # cursor's next internal fetch, and fetchall() on a result
-                # bigger than one arraysize batch (default 100) advances past
-                # earlier rows before we ever get to read their LOBs.
-                rows = [
-                    [await render_lob(v, self._register_lob) for v in row]
-                    async for row in cur
-                ]
-                # Only now the rows are all in hand: collecting messages runs
-                # statements of its own, which would strand the LOB locators.
+                source = _CursorSource(self, cur, query, columns)
                 return ReadResult(
-                    columns=columns,
-                    rows=rows,
-                    rows_total=len(rows),
-                    messages=await self._collect_messages(cur, query),
+                    columns=columns, rows=[], rows_total=None, source=source
                 )
             invalidate_cache(self._conn)
             return WriteResult(
@@ -250,11 +241,15 @@ class OracleDriver(OracleMeta, BaseDriver):
                 messages=await self._collect_messages(cur, query),
             )
         except Exception as exc:
-            _maybe_raise_connection_lost(exc)
-            _maybe_raise_decode_error(exc)
-            if isinstance(exc, oracledb.DatabaseError):
-                raise DriverError(_format_db_error(exc, query)) from exc
+            self._translate_error(exc, query)
             raise
+
+    def _translate_error(self, exc: Exception, query: str) -> None:
+        """Raise the driver-level error for an exception from the user's statement."""
+        _maybe_raise_connection_lost(exc)
+        _maybe_raise_decode_error(exc)
+        if isinstance(exc, oracledb.DatabaseError):
+            raise DriverError(_format_db_error(exc, query)) from exc
 
     async def _execute_load(self, cmd: LoadCommand) -> WriteResult:
         """Load a local delimited file into a table, a batch of rows per round-trip.
@@ -617,7 +612,9 @@ class OracleDriver(OracleMeta, BaseDriver):
     async def explore_preview(self, path: list[str]) -> ReadResult | None:
         match path:
             case [schema, table]:
-                result = await self.execute(build_preview_query(schema, table))
+                result = await read_all(
+                    await self.execute(build_preview_query(schema, table))
+                )
                 return result if isinstance(result, ReadResult) else None
             case _:
                 return None
@@ -1131,3 +1128,45 @@ def _exc_message(exc: BaseException) -> str:
         seen.add(id(cause))
         cause = cause.__cause__ or cause.__context__
     return msg
+
+
+class _CursorSource(RowSource):
+    """An Oracle cursor read a page at a time.
+
+    A LOB locator is only valid until the cursor's next internal fetch, so
+    every pull reads exactly the rows it returns — ``prefetchrows`` is 0 and
+    ``arraysize`` matches the pull — and renders their LOBs before returning.
+    Nothing is then left in the cursor's buffer for another statement on the
+    connection (another request, or collecting messages) to strand.
+
+    Args:
+        driver: The driver that ran the statement.
+        cur: Its cursor, executed and not yet fetched from.
+        query: The statement, for error messages and DBMS_OUTPUT.
+        columns: The result's column names.
+    """
+
+    def __init__(
+        self, driver: OracleDriver, cur: Any, query: str, columns: list[str]
+    ) -> None:
+        super().__init__(columns)
+        self._driver = driver
+        self._cur = cur
+        self._query = query
+
+    async def _pull(self, n: int) -> list[list[Any]]:
+        self._cur.arraysize = n
+        try:
+            return [
+                [await render_lob(v, self._driver._register_lob) for v in row]
+                for row in await self._cur.fetchmany(n)
+            ]
+        except Exception as exc:
+            self._driver._translate_error(exc, self._query)
+            raise
+
+    async def messages(self) -> list[ExecuteMessage]:
+        return await self._driver._collect_messages(self._cur, self._query)
+
+    async def _release(self) -> None:
+        self._cur.close()

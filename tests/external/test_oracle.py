@@ -13,6 +13,7 @@ server is unreachable.
 """
 
 import asyncio
+import base64
 import dataclasses
 import os
 import uuid
@@ -20,12 +21,13 @@ from collections.abc import AsyncGenerator
 
 import pytest
 
-from grannos.drivers.base import DriverSettings
+from grannos.drivers.base import DriverSettings, read_all
 from grannos.drivers.oracle.driver import OracleDriver
 from grannos.protocol import (
     EntityDescription,
     FieldDescription,
     IndexDescription,
+    LobPlaceholder,
     MessageLevel,
     NodeType,
     ReadResult,
@@ -60,7 +62,7 @@ async def driver() -> AsyncGenerator[OracleDriver, None]:
 
 @pytest.fixture
 async def schema(driver: OracleDriver) -> str:
-    result = await driver.execute("SELECT USER FROM DUAL", [])
+    result = await read_all(await driver.execute("SELECT USER FROM DUAL", []))
     assert isinstance(result, ReadResult)
     return result.rows[0][0]
 
@@ -86,7 +88,7 @@ async def driver2() -> AsyncGenerator[OracleDriver, None]:
 
 @pytest.fixture
 async def schema2(driver2: OracleDriver) -> str:
-    result = await driver2.execute("SELECT USER FROM DUAL", [])
+    result = await read_all(await driver2.execute("SELECT USER FROM DUAL", []))
     assert isinstance(result, ReadResult)
     return result.rows[0][0]
 
@@ -159,19 +161,23 @@ class TestReconnect:
     ) -> None:
         await driver._conn.close()
         await driver.reconnect()
-        result = await driver.execute("SELECT 1 FROM DUAL", [])
+        result = await read_all(await driver.execute("SELECT 1 FROM DUAL", []))
         assert isinstance(result, ReadResult)
 
 
 class TestExecute:
     async def test_should_return_columns_and_rows(self, driver: OracleDriver) -> None:
-        result = await driver.execute("SELECT 1 AS n, 'hello' AS s FROM DUAL", [])
+        result = await read_all(
+            await driver.execute("SELECT 1 AS n, 'hello' AS s FROM DUAL", [])
+        )
         assert isinstance(result, ReadResult)
         assert result.columns == ["N", "S"]
         assert result.rows == [[1, "hello"]]
 
     async def test_should_support_positional_params(self, driver: OracleDriver) -> None:
-        result = await driver.execute("SELECT :1 AS val FROM DUAL", [42])
+        result = await read_all(
+            await driver.execute("SELECT :1 AS val FROM DUAL", [42])
+        )
         assert isinstance(result, ReadResult)
         assert result.rows == [[42]]
 
@@ -181,8 +187,10 @@ class TestExecute:
         await driver.execute(
             f"CREATE TABLE {schema}.{table} (id NUMBER, val VARCHAR2(50))", []
         )
-        result = await driver.execute(
-            f"INSERT INTO {schema}.{table} VALUES (:1, :2)", [1, "hello"]
+        result = await read_all(
+            await driver.execute(
+                f"INSERT INTO {schema}.{table} VALUES (:1, :2)", [1, "hello"]
+            )
         )
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 1
@@ -193,7 +201,9 @@ class TestExecute:
         await driver.execute(f"CREATE TABLE {schema}.{table} (id NUMBER)", [])
         await driver.execute(f"INSERT INTO {schema}.{table} VALUES (:1)", [1])
         await driver.execute(f"INSERT INTO {schema}.{table} VALUES (:1)", [2])
-        result = await driver.execute(f"DELETE FROM {schema}.{table}", [])
+        result = await read_all(
+            await driver.execute(f"DELETE FROM {schema}.{table}", [])
+        )
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 2
 
@@ -206,7 +216,9 @@ class TestExecute:
         await driver.execute(
             f"INSERT INTO {schema}.{table} VALUES (:1, :2)", [1, "hello"]
         )
-        result = await driver.execute(f"SELECT id, val FROM {schema}.{table}", [])
+        result = await read_all(
+            await driver.execute(f"SELECT id, val FROM {schema}.{table}", [])
+        )
         assert isinstance(result, ReadResult)
         assert result.columns == ["ID", "VAL"]
         assert result.rows == [[1, "hello"]]
@@ -217,17 +229,21 @@ class TestCancel:
         # No explicit conn.cancel(): oracledb's async thin mode already sends
         # a break when the awaiting task is cancelled, and calling it on top
         # of that leaves the connection hanging.
-        task = asyncio.create_task(
-            driver.execute(
-                "SELECT COUNT(*) FROM all_objects a, all_objects b, all_objects c"
+        # The count runs on the first fetch: nothing is prefetched on execute.
+        async def run() -> object:
+            return await read_all(
+                await driver.execute(
+                    "SELECT COUNT(*) FROM all_objects a, all_objects b, all_objects c"
+                )
             )
-        )
+
+        task = asyncio.create_task(run())
         await asyncio.sleep(1)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, timeout=5)
         result = await asyncio.wait_for(
-            driver.execute("SELECT 1 AS n FROM dual"), timeout=5
+            read_all(await driver.execute("SELECT 1 AS n FROM dual")), timeout=5
         )
         assert isinstance(result, ReadResult)
         assert result.rows == [[1]]
@@ -237,12 +253,14 @@ class TestTrailingSemicolon:
     async def test_select_with_trailing_semicolon_runs(
         self, driver: OracleDriver
     ) -> None:
-        result = await driver.execute("SELECT 1 AS n FROM dual; -- done", [])
+        result = await read_all(
+            await driver.execute("SELECT 1 AS n FROM dual; -- done", [])
+        )
         assert isinstance(result, ReadResult)
         assert result.rows == [[1]]
 
     async def test_plsql_block_keeps_its_semicolon(self, driver: OracleDriver) -> None:
-        result = await driver.execute("BEGIN NULL; END;", [])
+        result = await read_all(await driver.execute("BEGIN NULL; END;", []))
         assert isinstance(result, WriteResult)
 
 
@@ -257,7 +275,9 @@ class TestUndecodableBytes:
     async def test_execute_replaces_undecodable_bytes(
         self, driver: OracleDriver
     ) -> None:
-        result = await driver.execute(f"SELECT {self.BAD_BYTES} AS bad FROM DUAL", [])
+        result = await read_all(
+            await driver.execute(f"SELECT {self.BAD_BYTES} AS bad FROM DUAL", [])
+        )
         assert isinstance(result, ReadResult)
         assert result.rows == [["A\ufffdB"]]
 
@@ -966,8 +986,11 @@ class TestExecuteMessages:
     async def test_dbms_output_is_returned_as_info_messages(
         self, driver: OracleDriver
     ) -> None:
-        result = await driver.execute(
-            "BEGIN DBMS_OUTPUT.PUT_LINE('one'); DBMS_OUTPUT.PUT_LINE('two'); END;", []
+        result = await read_all(
+            await driver.execute(
+                "BEGIN DBMS_OUTPUT.PUT_LINE('one'); DBMS_OUTPUT.PUT_LINE('two'); END;",
+                [],
+            )
         )
         assert [(m.level, m.text) for m in result.messages] == [
             (MessageLevel.INFO, "one"),
@@ -977,14 +1000,14 @@ class TestExecuteMessages:
     async def test_statement_without_output_has_no_messages(
         self, driver: OracleDriver
     ) -> None:
-        result = await driver.execute("SELECT 1 FROM DUAL", [])
+        result = await read_all(await driver.execute("SELECT 1 FROM DUAL", []))
         assert result.messages == []
 
     async def test_output_does_not_leak_into_the_next_statement(
         self, driver: OracleDriver
     ) -> None:
         await driver.execute("BEGIN DBMS_OUTPUT.PUT_LINE('first'); END;", [])
-        result = await driver.execute("SELECT 1 FROM DUAL", [])
+        result = await read_all(await driver.execute("SELECT 1 FROM DUAL", []))
         assert result.messages == []
 
     async def test_output_from_a_function_called_by_a_select(
@@ -997,7 +1020,9 @@ class TestExecuteMessages:
             [],
         )
         try:
-            result = await driver.execute(f"SELECT {name} FROM DUAL", [])
+            result = await read_all(
+                await driver.execute(f"SELECT {name} FROM DUAL", [])
+            )
             assert isinstance(result, ReadResult)
             assert result.rows == [[1]]
             assert [m.text for m in result.messages] == ["from function"]
@@ -1006,15 +1031,19 @@ class TestExecuteMessages:
 
     async def test_output_survives_reconnect(self, driver: OracleDriver) -> None:
         await driver.reconnect()
-        result = await driver.execute("BEGIN DBMS_OUTPUT.PUT_LINE('alive'); END;", [])
+        result = await read_all(
+            await driver.execute("BEGIN DBMS_OUTPUT.PUT_LINE('alive'); END;", [])
+        )
         assert [m.text for m in result.messages] == ["alive"]
 
     async def test_compilation_errors_are_returned_as_warnings(
         self, driver: OracleDriver, proc: str
     ) -> None:
-        result = await driver.execute(
-            f"CREATE OR REPLACE PROCEDURE {proc} AS\nBEGIN\n    no_such_thing();\nEND;",
-            [],
+        result = await read_all(
+            await driver.execute(
+                f"CREATE OR REPLACE PROCEDURE {proc} AS\nBEGIN\n    no_such_thing();\nEND;",
+                [],
+            )
         )
         assert isinstance(result, WriteResult)
         warnings = [m for m in result.messages if m.level == MessageLevel.WARNING]
@@ -1030,7 +1059,7 @@ class TestExecuteMessages:
             "    no_such_thing();\n"
             "END;"
         )
-        result = await driver.execute(query, [])
+        result = await read_all(await driver.execute(query, []))
         bad = next(m for m in result.messages if "PLS-00201" in m.text)
         # Line 4 col 5 is the "no_such_thing()" call in the submitted text.
         assert bad.line is not None
@@ -1040,8 +1069,10 @@ class TestExecuteMessages:
     async def test_procedure_that_compiles_has_no_warnings(
         self, driver: OracleDriver, proc: str
     ) -> None:
-        result = await driver.execute(
-            f"CREATE OR REPLACE PROCEDURE {proc} AS BEGIN NULL; END;", []
+        result = await read_all(
+            await driver.execute(
+                f"CREATE OR REPLACE PROCEDURE {proc} AS BEGIN NULL; END;", []
+            )
         )
         assert result.messages == []
 
@@ -1267,12 +1298,14 @@ class TestLoad:
         path = tmp_path / "rows.csv"
         path.write_text("ID,NAME\n1,alice\n2,bob\n")
 
-        result = await driver.execute(f"LOAD {schema}.{table} FROM '{path}' (HEADER)")
+        result = await read_all(
+            await driver.execute(f"LOAD {schema}.{table} FROM '{path}' (HEADER)")
+        )
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 2
 
-        rows = await driver.execute(
-            f"SELECT ID, NAME FROM {schema}.{table} ORDER BY ID"
+        rows = await read_all(
+            await driver.execute(f"SELECT ID, NAME FROM {schema}.{table} ORDER BY ID")
         )
         assert isinstance(rows, ReadResult)
         assert rows.rows == [[1, "alice"], [2, "bob"]]
@@ -1286,11 +1319,13 @@ class TestLoad:
         path = tmp_path / "rows.csv"
         path.write_text("1,alice\n")
 
-        result = await driver.execute(f"LOAD {schema}.{table} '{path}'")
+        result = await read_all(await driver.execute(f"LOAD {schema}.{table} '{path}'"))
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 1
 
-        rows = await driver.execute(f"SELECT NAME FROM {schema}.{table}")
+        rows = await read_all(
+            await driver.execute(f"SELECT NAME FROM {schema}.{table}")
+        )
         assert isinstance(rows, ReadResult)
         assert rows.rows == [["alice"]]
 
@@ -1305,14 +1340,18 @@ class TestLoad:
         path = tmp_path / "rows.tsv"
         path.write_text("1\tNA\n2\tzed\n")
 
-        result = await driver.execute(
-            f"LOAD {schema}.{table} (ID, NAME) FROM '{path}' "
-            "(DELIMITER '\\t', NULL 'NA')"
+        result = await read_all(
+            await driver.execute(
+                f"LOAD {schema}.{table} (ID, NAME) FROM '{path}' "
+                "(DELIMITER '\\t', NULL 'NA')"
+            )
         )
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 2
 
-        rows = await driver.execute(f"SELECT NAME FROM {schema}.{table} ORDER BY ID")
+        rows = await read_all(
+            await driver.execute(f"SELECT NAME FROM {schema}.{table} ORDER BY ID")
+        )
         assert isinstance(rows, ReadResult)
         assert rows.rows == [[None], ["zed"]]
 
@@ -1329,11 +1368,15 @@ class TestLoad:
         path = tmp_path / "rows.csv"
         path.write_text('1,"",\n')
 
-        result = await driver.execute(f"LOAD {schema}.{table} FROM '{path}'")
+        result = await read_all(
+            await driver.execute(f"LOAD {schema}.{table} FROM '{path}'")
+        )
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 1
 
-        rows = await driver.execute(f"SELECT ID, NAME, HIRED FROM {schema}.{table}")
+        rows = await read_all(
+            await driver.execute(f"SELECT ID, NAME, HIRED FROM {schema}.{table}")
+        )
         assert isinstance(rows, ReadResult)
         assert rows.rows == [[1, None, None]]
 
@@ -1345,12 +1388,16 @@ class TestLoad:
         path = tmp_path / "rows.csv"
         path.write_text("2024-03-01\n")
 
-        result = await driver.execute(f"LOAD {schema}.{table} FROM '{path}'")
+        result = await read_all(
+            await driver.execute(f"LOAD {schema}.{table} FROM '{path}'")
+        )
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 1
 
-        rows = await driver.execute(
-            f"SELECT TO_CHAR(HIRED, 'YYYY-MM-DD') FROM {schema}.{table}"
+        rows = await read_all(
+            await driver.execute(
+                f"SELECT TO_CHAR(HIRED, 'YYYY-MM-DD') FROM {schema}.{table}"
+            )
         )
         assert isinstance(rows, ReadResult)
         assert rows.rows == [["2024-03-01"]]
@@ -1362,14 +1409,18 @@ class TestLoad:
         path = tmp_path / "rows.csv"
         path.write_text("HIRED\n2026-09-04\n")
 
-        result = await driver.execute(
-            f"LOAD {schema}.{table} FROM '{path}' (HEADER, DATEFORMAT 'YYYY-MM-DD')"
+        result = await read_all(
+            await driver.execute(
+                f"LOAD {schema}.{table} FROM '{path}' (HEADER, DATEFORMAT 'YYYY-MM-DD')"
+            )
         )
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 1
 
-        rows = await driver.execute(
-            f"SELECT TO_CHAR(HIRED, 'YYYY-MM-DD') FROM {schema}.{table}"
+        rows = await read_all(
+            await driver.execute(
+                f"SELECT TO_CHAR(HIRED, 'YYYY-MM-DD') FROM {schema}.{table}"
+            )
         )
         assert isinstance(rows, ReadResult)
         assert rows.rows == [["2026-09-04"]]
@@ -1378,7 +1429,7 @@ class TestLoad:
         self, driver: OracleDriver, schema: str, table: str, tmp_path
     ) -> None:
         await driver.execute(f"CREATE TABLE {schema}.{table} (HIRED DATE)", [])
-        before = await driver.execute(_NLS_DATE_FORMAT_QUERY, [])
+        before = await read_all(await driver.execute(_NLS_DATE_FORMAT_QUERY, []))
         assert isinstance(before, ReadResult)
         path = tmp_path / "rows.csv"
         path.write_text("2026-09-04\n")
@@ -1387,7 +1438,7 @@ class TestLoad:
             f"LOAD {schema}.{table} FROM '{path}' (DATEFORMAT 'YYYY-MM-DD')"
         )
 
-        after = await driver.execute(_NLS_DATE_FORMAT_QUERY, [])
+        after = await read_all(await driver.execute(_NLS_DATE_FORMAT_QUERY, []))
         assert isinstance(after, ReadResult)
         assert after.rows == before.rows
 
@@ -1410,14 +1461,18 @@ class TestLoad:
         path = tmp_path / "rows.csv"
         path.write_text("SEEN\n2026-09-04\n")
 
-        result = await driver.execute(
-            f"LOAD {schema}.{table} FROM '{path}' (HEADER, DATEFORMAT 'YYYY-MM-DD')"
+        result = await read_all(
+            await driver.execute(
+                f"LOAD {schema}.{table} FROM '{path}' (HEADER, DATEFORMAT 'YYYY-MM-DD')"
+            )
         )
         assert isinstance(result, WriteResult)
         assert result.rows_affected == 1
 
-        rows = await driver.execute(
-            f"SELECT TO_CHAR(SEEN, 'YYYY-MM-DD') FROM {schema}.{table}"
+        rows = await read_all(
+            await driver.execute(
+                f"SELECT TO_CHAR(SEEN, 'YYYY-MM-DD') FROM {schema}.{table}"
+            )
         )
         assert isinstance(rows, ReadResult)
         assert rows.rows == [["2026-09-04"]]
@@ -1453,7 +1508,9 @@ class TestLoad:
             await driver.execute(f"LOAD {schema}.{table} FROM '{path}' (BATCH 1)")
         await driver.execute("ROLLBACK", [])
 
-        rows = await driver.execute(f"SELECT COUNT(*) FROM {schema}.{table}")
+        rows = await read_all(
+            await driver.execute(f"SELECT COUNT(*) FROM {schema}.{table}")
+        )
         assert isinstance(rows, ReadResult)
         assert rows.rows == [[0]]
 
@@ -1566,3 +1623,42 @@ class TestMaintainedLoginSchema:
 
     async def test_other_logins_do_not_list_system(self, driver: OracleDriver) -> None:
         assert "SYSTEM" not in [i.name for i in await driver.explore_list([])]
+
+
+class TestPaging:
+    async def test_select_rows_are_read_a_page_at_a_time(
+        self, driver: OracleDriver
+    ) -> None:
+        result = await driver.execute(
+            "SELECT LEVEL AS n FROM DUAL CONNECT BY LEVEL <= 5", []
+        )
+        assert isinstance(result, ReadResult)
+        assert result.source is not None
+        assert await result.source.fetch(2) == ([[1], [2]], True)
+        assert await result.source.fetch(2) == ([[3], [4]], True)
+        assert await result.source.fetch(2) == ([[5]], False)
+        await result.source.close()
+
+    async def test_lobs_stay_readable_across_pages_and_other_statements(
+        self, driver: OracleDriver
+    ) -> None:
+        result = await driver.execute(
+            "SELECT TO_CLOB(RPAD('x', 4000, 'x')) || LEVEL AS c"
+            " FROM DUAL CONNECT BY LEVEL <= 5",
+            [],
+        )
+        assert isinstance(result, ReadResult)
+        assert result.source is not None
+        rows, _ = await result.source.fetch(2)
+        await read_all(await driver.execute("SELECT 1 FROM DUAL", []))
+        more, has_more = await result.source.fetch(10)
+        assert not has_more
+        await result.source.close()
+        contents = []
+        for [cell] in rows + more:
+            assert isinstance(cell, LobPlaceholder)
+            assert cell.ref is not None
+            download = await driver.explore_download_ref(cell.ref, None)
+            assert download.content_base64 is not None
+            contents.append(base64.b64decode(download.content_base64).decode())
+        assert contents == ["x" * 4000 + str(i) for i in range(1, 6)]

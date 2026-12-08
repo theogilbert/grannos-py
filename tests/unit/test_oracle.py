@@ -11,6 +11,7 @@ from grannos.drivers.base import (
     DriverError,
     DriverSettings,
     FindNotSupported,
+    read_all,
 )
 from grannos.drivers.oracle.driver import (
     OracleDriver,
@@ -39,9 +40,11 @@ from grannos.drivers.oracle.queries import (
     render_lob,
 )
 from grannos.protocol import (
+    ExecuteMessage,
     ExploreItem,
     IndexDescription,
     LobPlaceholder,
+    MessageLevel,
     NodeType,
     ReadResult,
     SearchScope,
@@ -77,6 +80,10 @@ def _make_driver(rows: list, has_oracle_maintained: bool) -> OracleDriver:
     conn = MagicMock(spec=oracledb.AsyncConnection)
     conn.cursor.return_value = cur
     return OracleDriver({}, conn, has_oracle_maintained, DriverSettings())
+
+
+async def read_all_of(driver: OracleDriver, query: str) -> object:
+    return await read_all(await driver.execute(query, []))
 
 
 def _make_db_error(message: str, offset: int = 0) -> oracledb.DatabaseError:
@@ -265,12 +272,12 @@ class TestExecuteRendersLobs:
         cur = MagicMock()
         cur.execute = AsyncMock()
         cur.description = [("ID",), ("NOTES",)]
-        cur.fetchall = AsyncMock(return_value=[(1, lob)])
-        cur.__aiter__.return_value = iter([(1, lob)])
+        cur.fetchmany = AsyncMock(side_effect=[[(1, lob)], []])
         conn = MagicMock(spec=oracledb.AsyncConnection)
         conn.cursor.return_value = cur
         driver = OracleDriver({}, conn, True, DriverSettings())
-        result = asyncio.run(driver.execute("SELECT id, notes FROM t", []))
+        setattr(driver, "_collect_messages", AsyncMock(return_value=[]))
+        result = asyncio.run(read_all_of(driver, "SELECT id, notes FROM t"))
         assert isinstance(result, ReadResult)
         assert result.rows[0][0] == 1
         placeholder = result.rows[0][1]
@@ -278,6 +285,60 @@ class TestExecuteRendersLobs:
         assert placeholder.text == "CLOB (3423 chars)"
         assert placeholder.ref is not None
         assert driver._lob_cache[placeholder.ref] == content
+
+
+class TestExecutePaging:
+    def _driver(self, cur: MagicMock) -> OracleDriver:
+        conn = MagicMock(spec=oracledb.AsyncConnection)
+        conn.cursor.return_value = cur
+        driver = OracleDriver({}, conn, True, DriverSettings())
+        setattr(driver, "_collect_messages", AsyncMock(return_value=[]))
+        return driver
+
+    def test_select_fetches_nothing_before_a_page_is_asked_for(self) -> None:
+        cur = MagicMock()
+        cur.execute = AsyncMock()
+        cur.description = [("ID",)]
+        cur.fetchmany = AsyncMock()
+        result = asyncio.run(self._driver(cur).execute("SELECT id FROM t", []))
+        assert isinstance(result, ReadResult)
+        assert result.source is not None
+        assert cur.prefetchrows == 0
+        cur.fetchmany.assert_not_called()
+
+    def test_each_pull_fetches_exactly_the_rows_it_asks_for(self) -> None:
+        cur = MagicMock()
+        cur.execute = AsyncMock()
+        cur.description = [("ID",)]
+        sizes: list[int] = []
+
+        async def fetchmany(n: int) -> list:
+            sizes.append(cur.arraysize)
+            return [(i,) for i in range(n)] if len(sizes) == 1 else []
+
+        cur.fetchmany = AsyncMock(side_effect=fetchmany)
+        driver = self._driver(cur)
+
+        async def run() -> tuple:
+            result = await driver.execute("SELECT id FROM t", [])
+            assert isinstance(result, ReadResult)
+            assert result.source is not None
+            return await result.source.fetch(2)
+
+        assert asyncio.run(run()) == ([[0], [1]], True)
+        assert sizes == [3]
+
+    def test_messages_are_collected_after_the_first_page(self) -> None:
+        cur = MagicMock()
+        cur.execute = AsyncMock()
+        cur.description = [("ID",)]
+        cur.fetchmany = AsyncMock(side_effect=[[(1,)], []])
+        driver = self._driver(cur)
+        message = ExecuteMessage(level=MessageLevel.INFO, text="hi")
+        setattr(driver, "_collect_messages", AsyncMock(return_value=[message]))
+        result = asyncio.run(read_all_of(driver, "SELECT id FROM t"))
+        assert isinstance(result, ReadResult)
+        assert result.messages == [message]
 
 
 class TestExecuteErrorPropagation:
