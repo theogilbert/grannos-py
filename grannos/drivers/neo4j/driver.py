@@ -22,7 +22,7 @@ from ...protocol import (
     ReadResult,
     WriteResult,
 )
-from ...tabular import flatten_docs
+from ...tabular import DocRowSource
 from ..base import (
     SAMPLE_SCAN_ROWS,
     BaseDriver,
@@ -30,6 +30,7 @@ from ..base import (
     DriverError,
     DriverSettings,
     build_column_samples,
+    read_all,
 )
 from ..comments import blank_comments
 from .meta import Neo4jMeta
@@ -113,37 +114,65 @@ class Neo4jDriver(Neo4jMeta, BaseDriver):
         """
         params = {str(i): v for i, v in enumerate(binds)}
         db = self.params.get("database", "neo4j")
+        session = None
         try:
-            async with self._driver.session(database=db) as session:
-                result = await _cypher(session, query, params, private=True)
-                keyword = _plan_keyword(query)
-                if keyword:
-                    summary = await result.consume()
-                    plan = summary.profile if keyword == "profile" else summary.plan
-                    if plan is not None:
-                        return _plan_to_result(plan, keyword == "profile")
-                    return WriteResult(rows_affected=0)
-                keys = result.keys()
-                if keys:
-                    rows = []
-                    async for record in result:
-                        rows.append(
-                            [_serialize(self._register_lob, record[k]) for k in keys]
-                        )
-                    return flatten_docs(list(keys), rows)
+            session = self._driver.session(database=db)
+            result = await _cypher(session, query, params, private=True)
+            keyword = _plan_keyword(query)
+            if keyword:
                 summary = await result.consume()
-                c = summary.counters
-                affected = (
-                    c.nodes_created
-                    + c.nodes_deleted
-                    + c.relationships_created
-                    + c.relationships_deleted
-                    + c.properties_set
+                await session.close()
+                plan = summary.profile if keyword == "profile" else summary.plan
+                if plan is not None:
+                    return _plan_to_result(plan, keyword == "profile")
+                return WriteResult(rows_affected=0)
+            keys = list(result.keys())
+            if keys:
+                # The result streams from the server as its pages are read,
+                # holding the session (not the driver) until it is closed;
+                # closing it discards what is left, an auto-commit
+                # transaction still committing whatever the query wrote.
+                return ReadResult(
+                    columns=[],
+                    rows=[],
+                    rows_total=None,
+                    source=DocRowSource(
+                        lambda n: self._fetch_records(result, keys, n),
+                        session.close,
+                        empty_columns=keys,
+                    ),
                 )
-                return WriteResult(rows_affected=affected)
+            summary = await result.consume()
+            await session.close()
+            c = summary.counters
+            affected = (
+                c.nodes_created
+                + c.nodes_deleted
+                + c.relationships_created
+                + c.relationships_deleted
+                + c.properties_set
+            )
+            return WriteResult(rows_affected=affected)
+        except BaseException as exc:
+            if session is not None:
+                await _close_quietly(session)
+            if isinstance(exc, Exception):
+                _maybe_raise_connection_lost(exc)
+                raise DriverError(str(exc)) from exc
+            raise
+
+    async def _fetch_records(
+        self, result: Any, keys: list[str], n: int
+    ) -> list[dict[str, Any]]:
+        try:
+            records = await result.fetch(n)
         except Exception as exc:
             _maybe_raise_connection_lost(exc)
             raise DriverError(str(exc)) from exc
+        return [
+            {k: _serialize(self._register_lob, record[k]) for k in keys}
+            for record in records
+        ]
 
     async def explore_list(self, path: list[str]) -> list[ExploreItem]:
         try:
@@ -207,13 +236,15 @@ class Neo4jDriver(Neo4jMeta, BaseDriver):
     async def explore_preview(self, path: list[str]) -> ReadResult | None:
         match path:
             case ["entities", label]:
-                result = await self.execute(
-                    f"MATCH (n:`{label}`) RETURN n LIMIT 10", []
+                result = await read_all(
+                    await self.execute(f"MATCH (n:`{label}`) RETURN n LIMIT 10", [])
                 )
                 return result if isinstance(result, ReadResult) else None
             case ["relationships", rel_type]:
-                result = await self.execute(
-                    f"MATCH ()-[r:`{rel_type}`]->() RETURN r LIMIT 10", []
+                result = await read_all(
+                    await self.execute(
+                        f"MATCH ()-[r:`{rel_type}`]->() RETURN r LIMIT 10", []
+                    )
                 )
                 return result if isinstance(result, ReadResult) else None
             case _:
@@ -567,6 +598,14 @@ def _serialize(
     if isinstance(value, (bytes, bytearray)):
         return register_lob(bytes(value), f"ByteArray ({len(value)} bytes)")
     return value
+
+
+async def _close_quietly(session: Any) -> None:
+    """Close a session after its statement failed; a dead link may refuse."""
+    try:
+        await session.close()
+    except Exception:
+        pass
 
 
 def _plan_keyword(query: str) -> str | None:

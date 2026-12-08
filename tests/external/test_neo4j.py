@@ -17,7 +17,7 @@ from collections.abc import AsyncGenerator
 
 import pytest
 
-from grannos.drivers.base import DriverSettings
+from grannos.drivers.base import DriverSettings, read_all
 from grannos.drivers.neo4j.driver import Neo4jDriver
 from grannos.explore_cache import CachingDriver, ConnectionCache
 from grannos.protocol import (
@@ -45,8 +45,10 @@ def _params() -> dict:
 
 async def _drop_user_indexes(driver: Neo4jDriver) -> None:
     """Drop all non-LOOKUP indexes (and their owning constraints) before each test."""
-    result = await driver.execute(
-        "SHOW INDEXES YIELD name, type WHERE type <> 'LOOKUP' RETURN name", []
+    result = await read_all(
+        await driver.execute(
+            "SHOW INDEXES YIELD name, type WHERE type <> 'LOOKUP' RETURN name", []
+        )
     )
     if isinstance(result, ReadResult):
         for row in result.rows:
@@ -78,32 +80,38 @@ async def clean_db(driver: Neo4jDriver) -> AsyncGenerator[None, None]:
 
 class TestExecute:
     async def test_should_return_columns_and_rows(self, driver: Neo4jDriver) -> None:
-        result = await driver.execute("RETURN 1 AS n, 'hello' AS s", [])
+        result = await read_all(await driver.execute("RETURN 1 AS n, 'hello' AS s", []))
         assert isinstance(result, ReadResult)
         assert result.columns == ["n", "s"]
         assert result.rows == [["1", "hello"]]
 
     async def test_should_accept_comments(self, driver: Neo4jDriver) -> None:
-        result = await driver.execute("// one\nRETURN 1 /* the */ AS n // n", [])
+        result = await read_all(
+            await driver.execute("// one\nRETURN 1 /* the */ AS n // n", [])
+        )
         assert isinstance(result, ReadResult)
         assert result.rows == [["1"]]
 
     async def test_should_explain_after_a_block_comment(
         self, driver: Neo4jDriver
     ) -> None:
-        result = await driver.execute("/* plan */ EXPLAIN MATCH (n) RETURN n", [])
+        result = await read_all(
+            await driver.execute("/* plan */ EXPLAIN MATCH (n) RETURN n", [])
+        )
         assert isinstance(result, ReadResult)
         assert result.rows
 
     async def test_should_support_positional_params(self, driver: Neo4jDriver) -> None:
-        result = await driver.execute("RETURN $0 AS val", [42])
+        result = await read_all(await driver.execute("RETURN $0 AS val", [42]))
         assert isinstance(result, ReadResult)
         assert result.rows == [["42"]]
 
     async def test_should_return_dml_result_for_create(
         self, driver: Neo4jDriver
     ) -> None:
-        result = await driver.execute("CREATE (n:User {name: 'Alice'})", [])
+        result = await read_all(
+            await driver.execute("CREATE (n:User {name: 'Alice'})", [])
+        )
         assert isinstance(result, WriteResult)
         assert result.rows_affected > 0
 
@@ -111,13 +119,13 @@ class TestExecute:
         self, driver: Neo4jDriver
     ) -> None:
         await driver.execute("CREATE (n:User {name: 'Alice'})", [])
-        result = await driver.execute("MATCH (n:User) DELETE n", [])
+        result = await read_all(await driver.execute("MATCH (n:User) DELETE n", []))
         assert isinstance(result, WriteResult)
         assert result.rows_affected > 0
 
     async def test_should_serialize_node_to_dict(self, driver: Neo4jDriver) -> None:
         await driver.execute("CREATE (:User {name: 'Alice', age: 30})", [])
-        result = await driver.execute("MATCH (p:User) RETURN p", [])
+        result = await read_all(await driver.execute("MATCH (p:User) RETURN p", []))
         assert isinstance(result, ReadResult)
         assert len(result.rows) == 1
         row = dict(zip(result.columns, result.rows[0]))
@@ -132,7 +140,9 @@ class TestExecute:
             "CREATE (:User {name: 'Alice'})-[:BOUGHT {price: 9.99}]->(:Product {name: 'Book'})",
             [],
         )
-        result = await driver.execute("MATCH ()-[r:BOUGHT]->() RETURN r", [])
+        result = await read_all(
+            await driver.execute("MATCH ()-[r:BOUGHT]->() RETURN r", [])
+        )
         assert isinstance(result, ReadResult)
         row = dict(zip(result.columns, result.rows[0]))
         assert row["r._type"] == "BOUGHT"
@@ -140,7 +150,9 @@ class TestExecute:
 
     async def test_should_persist_within_connection(self, driver: Neo4jDriver) -> None:
         await driver.execute("CREATE (n:User {name: 'Alice'})", [])
-        result = await driver.execute("MATCH (n:User) RETURN n.name AS name", [])
+        result = await read_all(
+            await driver.execute("MATCH (n:User) RETURN n.name AS name", [])
+        )
         assert isinstance(result, ReadResult)
         assert result.rows == [["Alice"]]
 
@@ -422,3 +434,40 @@ class TestExploreSymbols:
             ("Person.name", NodeType.PROPERTY),
             ("ACTED_IN.roles", NodeType.PROPERTY),
         ]
+
+
+class TestPaging:
+    async def test_records_are_read_a_page_at_a_time(self, driver: Neo4jDriver) -> None:
+        result = await driver.execute("UNWIND range(1, 5) AS n RETURN n", [])
+        assert isinstance(result, ReadResult)
+        assert result.source is not None
+        assert await result.source.fetch(2) == ([["1"], ["2"]], True)
+        assert await result.source.fetch(2) == ([["3"], ["4"]], True)
+        await result.source.close()
+        after = await read_all(await driver.execute("RETURN 42 AS n", []))
+        assert isinstance(after, ReadResult)
+        assert after.rows == [["42"]]
+
+    async def test_created_rows_left_unread_are_still_written(
+        self, driver: Neo4jDriver
+    ) -> None:
+        result = await driver.execute(
+            "UNWIND range(1, 5) AS n CREATE (p:Paged {n: n}) RETURN p.n", []
+        )
+        assert isinstance(result, ReadResult)
+        assert result.source is not None
+        await result.source.fetch(1)
+        await result.source.close()
+        count = await read_all(
+            await driver.execute("MATCH (p:Paged) RETURN count(p) AS c", [])
+        )
+        assert isinstance(count, ReadResult)
+        assert count.rows == [["5"]]
+
+    async def test_empty_result_reports_its_keys(self, driver: Neo4jDriver) -> None:
+        result = await read_all(
+            await driver.execute("MATCH (n:NoSuchLabel) RETURN n.a AS a", [])
+        )
+        assert isinstance(result, ReadResult)
+        assert result.columns == ["a"]
+        assert result.rows == []

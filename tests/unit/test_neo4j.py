@@ -1,13 +1,18 @@
 """Unit tests for Neo4jDriver — no live database required."""
 
 import asyncio
-from contextlib import asynccontextmanager
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 
 import neo4j.exceptions
 import pytest
 
-from grannos.drivers.base import ConnectionLostError, DriverError, DriverSettings
+from grannos.drivers.base import (
+    ConnectionLostError,
+    DriverError,
+    DriverSettings,
+    read_all,
+)
 from grannos.drivers.neo4j.driver import (
     Neo4jDriver,
     _maybe_raise_connection_lost,
@@ -23,15 +28,34 @@ def _make_driver(summary: MagicMock) -> Neo4jDriver:
     result.keys = MagicMock(return_value=[])
     result.consume = AsyncMock(return_value=summary)
 
+    driver_mock = MagicMock()
+    driver_mock.session = MagicMock(return_value=_make_session(result))
+    return Neo4jDriver({}, driver_mock, DriverSettings())
+
+
+def _make_session(result: MagicMock) -> MagicMock:
+    """A session usable both as ``async with`` and closed by hand, like neo4j's."""
     session = MagicMock()
     session.run = AsyncMock(return_value=result)
+    session.close = AsyncMock()
+    session.__aenter__.return_value = session
+    return session
 
-    @asynccontextmanager
-    async def _session(**_):
-        yield session
 
+def _make_records_driver(keys: list[str], records: list[dict]) -> Neo4jDriver:
+    """A driver whose statement returns `records`, fetched in order."""
+    remaining = list(records)
+
+    async def fetch(n: int) -> list[dict]:
+        out = remaining[:n]
+        del remaining[:n]
+        return out
+
+    result = MagicMock()
+    result.keys = MagicMock(return_value=keys)
+    result.fetch = AsyncMock(side_effect=fetch)
     driver_mock = MagicMock()
-    driver_mock.session = _session
+    driver_mock.session = MagicMock(return_value=_make_session(result))
     return Neo4jDriver({}, driver_mock, DriverSettings())
 
 
@@ -235,3 +259,43 @@ class TestSerialize:
     def test_renders_byte_array_nested_in_list(self) -> None:
         result = _serialize(_null_register_lob, [bytearray(b"\x00\x01")])
         assert result == [LobPlaceholder(text="ByteArray (2 bytes)")]
+
+
+class TestExecutePaging:
+    def test_records_are_read_a_page_at_a_time(self) -> None:
+        driver = _make_records_driver(["n"], [{"n": i} for i in range(3)])
+
+        async def run() -> list:
+            result = await driver.execute("MATCH (n) RETURN n.v AS n", [])
+            assert isinstance(result, ReadResult)
+            assert result.source is not None
+            pages = [await result.source.fetch(2), await result.source.fetch(2)]
+            await result.source.close()
+            return pages
+
+        assert asyncio.run(run()) == [([["0"], ["1"]], True), ([["2"]], False)]
+
+    def test_closing_the_result_closes_its_session(self) -> None:
+        driver = _make_records_driver(["n"], [{"n": 1}])
+
+        async def run() -> None:
+            result = await driver.execute("RETURN 1 AS n", [])
+            assert isinstance(result, ReadResult)
+            assert result.source is not None
+            await result.source.close()
+
+        asyncio.run(run())
+        cast(MagicMock, driver._driver).session.return_value.close.assert_awaited_once()
+
+    def test_empty_result_reports_its_keys(self) -> None:
+        driver = _make_records_driver(["a", "b"], [])
+
+        async def run() -> object:
+            return await read_all(
+                await driver.execute("MATCH (n) RETURN 1 AS a, 2 AS b", [])
+            )
+
+        result = asyncio.run(run())
+        assert isinstance(result, ReadResult)
+        assert result.columns == ["a", "b"]
+        assert result.rows == []
