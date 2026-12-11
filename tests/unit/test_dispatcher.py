@@ -1399,24 +1399,74 @@ class TestIdleTimeout:
         await asyncio.sleep(0.15)
         assert mock_driver.disconnect.await_count == 1
 
-    async def test_should_reconnect_on_execute_after_timeout_fired(
+    async def test_should_reconnect_before_executing_after_timeout_fired(
         self, dispatcher: Dispatcher, mock_driver: AsyncMock
     ) -> None:
+        calls: list[str] = []
+        mock_driver.reconnect.side_effect = lambda: calls.append("reconnect")
+
+        async def execute(query: str, binds: list[Any]) -> ReadResult:
+            calls.append("execute")
+            return ReadResult(columns=[], rows=[], rows_total=0)
+
+        mock_driver.execute.side_effect = execute
         r = await dispatcher.dispatch(
             Method.CONNECT, {"driver": "mock", "idle_timeout": 0.05}, noop_progress
         )
         assert isinstance(r, ConnectResult)
         await asyncio.sleep(0.15)
-        mock_driver.execute.side_effect = [
-            ConnectionLostError(),
-            ReadResult(columns=[], rows=[], rows_total=0),
-        ]
         await dispatcher.dispatch(
             Method.EXECUTE,
             {"connection_id": r.connection_id, "query": "SELECT 1"},
             noop_progress,
         )
-        mock_driver.reconnect.assert_awaited_once()
+        await dispatcher.dispatch(
+            Method.EXECUTE,
+            {"connection_id": r.connection_id, "query": "SELECT 1"},
+            noop_progress,
+        )
+        assert calls == ["reconnect", "execute", "execute"]
+
+    async def test_request_waits_for_an_idle_close_in_progress(
+        self, dispatcher: Dispatcher, mock_driver: AsyncMock
+    ) -> None:
+        calls: list[str] = []
+        gate = asyncio.Event()
+
+        async def disconnect() -> None:
+            calls.append("disconnect started")
+            await gate.wait()
+            calls.append("disconnect finished")
+
+        async def execute(query: str, binds: list[Any]) -> ReadResult:
+            calls.append("execute")
+            return ReadResult(columns=[], rows=[], rows_total=0)
+
+        mock_driver.disconnect.side_effect = disconnect
+        mock_driver.reconnect.side_effect = lambda: calls.append("reconnect")
+        mock_driver.execute.side_effect = execute
+        r = await dispatcher.dispatch(
+            Method.CONNECT, {"driver": "mock", "idle_timeout": 0.05}, noop_progress
+        )
+        assert isinstance(r, ConnectResult)
+        await asyncio.sleep(0.1)
+        task = asyncio.create_task(
+            dispatcher.dispatch(
+                Method.EXECUTE,
+                {"connection_id": r.connection_id, "query": "SELECT 1"},
+                noop_progress,
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert calls == ["disconnect started"]
+        gate.set()
+        await task
+        assert calls == [
+            "disconnect started",
+            "disconnect finished",
+            "reconnect",
+            "execute",
+        ]
 
     async def test_no_disconnect_when_driver_default_timeout_is_zero(
         self, dispatcher: Dispatcher, mock_driver: AsyncMock

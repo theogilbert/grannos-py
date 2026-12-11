@@ -114,6 +114,9 @@ class Connection:
         self.result: OpenResult | None = None
         """The paged result open for execute.fetch, at most one per connection:
         a new execute closes it."""
+        self._idle_closed = False
+        """Set once the idle timer has closed the driver's connection, which
+        the next request reopens before it runs."""
 
     def reset_cache(self, path: list[str]) -> None:
         self.driver.reset_cache(path)
@@ -155,10 +158,25 @@ class Connection:
         if self._idle_timer:
             self._idle_timer.reset()
 
+    async def reopen_if_idle_closed(self) -> None:
+        """Reopen the connection if the idle timer closed it.
+
+        Done before the request rather than left to the driver to notice the
+        closed handle, which it reports as a lost connection — and a statement
+        is never run again after one, since it may already have taken effect.
+        """
+        if self._idle_closed:
+            await self.driver.reconnect()
+            self._idle_closed = False
+
     async def _on_idle_expire(self, timeout: float) -> None:
-        logger.info(f"Connection {self.id} idle for {timeout}s — closing")
-        await self.close_result()
-        await self.driver.disconnect()
+        # Held for the whole close, so a request arriving meanwhile waits for
+        # it to finish instead of running on a connection being closed.
+        async with self._semaphore:
+            logger.info(f"Connection {self.id} idle for {timeout}s — closing")
+            await self.close_result()
+            await self.driver.disconnect()
+            self._idle_closed = True
         if self._send_event:
             await self._send_event(
                 Event(
@@ -275,6 +293,7 @@ class Dispatcher:
             case _ if method in self._conn_handlers:
                 conn = self._require_conn(params)
                 async with conn:
+                    await conn.reopen_if_idle_closed()
                     if (
                         method not in (Method.EXECUTE_FETCH, Method.EXECUTE_CLOSE)
                         and conn.result is not None
@@ -725,18 +744,26 @@ class IdleTimer:
         """Callback invoked when the idle watchdog fires."""
         self._timeout: float = timeout
         """Registered timeout duration in seconds."""
+        self._firing = False
+        """True while `on_expire` runs, which a cancel must not interrupt."""
         self._task: asyncio.Task = asyncio.create_task(self._watchdog())
         """Active watchdog task."""
 
     def reset(self) -> None:
         """Restart the idle timer."""
-        self._task.cancel()
+        self.cancel()
         self._task = asyncio.create_task(self._watchdog())
 
     def cancel(self) -> None:
-        """Cancel the idle timer."""
-        self._task.cancel()
+        """Cancel the idle timer, unless it has already fired: cancelling
+        `on_expire` part-way would leave what it was closing half-closed."""
+        if not self._firing:
+            self._task.cancel()
 
     async def _watchdog(self) -> None:
         await asyncio.sleep(self._timeout)
-        await self._on_expire(self._timeout)
+        self._firing = True
+        try:
+            await self._on_expire(self._timeout)
+        finally:
+            self._firing = False
