@@ -500,7 +500,36 @@ class TestExecute:
                 noop_progress,
             )
 
-    async def test_returns_result_after_reconnect_on_connection_lost(
+    async def test_connection_lost_during_execute_should_not_run_it_again(
+        self, connected: tuple[Dispatcher, str, AsyncMock]
+    ) -> None:
+        disp, conn_id, driver = connected
+        driver.execute.side_effect = [
+            ConnectionLostError("link down"),
+            WriteResult(rows_affected=1),
+        ]
+        with pytest.raises(DriverError, match="did not run it again"):
+            await disp.dispatch(
+                Method.EXECUTE,
+                {"connection_id": conn_id, "query": "UPDATE t SET n = n + 1"},
+                noop_progress,
+            )
+        driver.execute.assert_awaited_once()
+
+    async def test_connection_lost_during_execute_should_say_why(
+        self, connected: tuple[Dispatcher, str, AsyncMock]
+    ) -> None:
+        disp, conn_id, driver = connected
+        driver.execute.side_effect = ConnectionLostError("link down")
+        with pytest.raises(DriverError, match="link down") as info:
+            await disp.dispatch(
+                Method.EXECUTE,
+                {"connection_id": conn_id, "query": "SELECT 1"},
+                noop_progress,
+            )
+        assert "uncommitted changes were rolled back" in str(info.value)
+
+    async def test_connection_lost_during_execute_should_reconnect(
         self, connected: tuple[Dispatcher, str, AsyncMock]
     ) -> None:
         disp, conn_id, driver = connected
@@ -508,6 +537,13 @@ class TestExecute:
             ConnectionLostError(),
             ReadResult(columns=["n"], rows=[[42]], rows_total=1),
         ]
+        with pytest.raises(DriverError):
+            await disp.dispatch(
+                Method.EXECUTE,
+                {"connection_id": conn_id, "query": "SELECT 1"},
+                noop_progress,
+            )
+        driver.reconnect.assert_awaited_once()
         result = await disp.dispatch(
             Method.EXECUTE,
             {"connection_id": conn_id, "query": "SELECT 1"},
@@ -517,63 +553,32 @@ class TestExecute:
             columns=["n"], rows=[[42]], rows_total=1, duration_ms=ANY
         )
 
-    async def test_reports_driver_error_when_connection_lost_after_reconnect(
+    async def test_connection_lost_during_execute_should_send_reconnecting_progress(
         self, connected: tuple[Dispatcher, str, AsyncMock]
     ) -> None:
         disp, conn_id, driver = connected
-        driver.execute.side_effect = [
-            ConnectionLostError("link down"),
-            ConnectionLostError("link down"),
-        ]
-        with pytest.raises(DriverError, match="link down"):
+        driver.execute.side_effect = ConnectionLostError()
+        progress = AsyncMock()
+        with pytest.raises(DriverError):
+            await disp.dispatch(
+                Method.EXECUTE,
+                {"connection_id": conn_id, "query": "SELECT 1"},
+                progress,
+            )
+        progress.assert_any_await("reconnecting", ANY)
+
+    async def test_failed_reconnect_after_lost_connection_should_raise_its_error(
+        self, connected: tuple[Dispatcher, str, AsyncMock]
+    ) -> None:
+        disp, conn_id, driver = connected
+        driver.execute.side_effect = ConnectionLostError()
+        driver.reconnect.side_effect = DriverError("host unreachable")
+        with pytest.raises(DriverError, match="host unreachable"):
             await disp.dispatch(
                 Method.EXECUTE,
                 {"connection_id": conn_id, "query": "SELECT 1"},
                 noop_progress,
             )
-
-    async def test_reconnects_when_connection_is_lost(
-        self, connected: tuple[Dispatcher, str, AsyncMock]
-    ) -> None:
-        disp, conn_id, driver = connected
-        driver.execute.side_effect = [
-            ConnectionLostError(),
-            ReadResult(columns=[], rows=[], rows_total=0),
-        ]
-        await disp.dispatch(
-            Method.EXECUTE,
-            {"connection_id": conn_id, "query": "SELECT 1"},
-            noop_progress,
-        )
-        driver.reconnect.assert_awaited_once()
-
-    async def test_sends_reconnecting_progress_when_connection_is_lost(
-        self, connected: tuple[Dispatcher, str, AsyncMock]
-    ) -> None:
-        disp, conn_id, driver = connected
-        driver.execute.side_effect = [
-            ConnectionLostError(),
-            ReadResult(columns=[], rows=[], rows_total=0),
-        ]
-        progress = AsyncMock()
-        await disp.dispatch(
-            Method.EXECUTE, {"connection_id": conn_id, "query": "SELECT 1"}, progress
-        )
-        progress.assert_any_await("reconnecting", ANY)
-
-    async def test_sends_executing_progress_after_successful_reconnect(
-        self, connected: tuple[Dispatcher, str, AsyncMock]
-    ) -> None:
-        disp, conn_id, driver = connected
-        driver.execute.side_effect = [
-            ConnectionLostError(),
-            ReadResult(columns=[], rows=[], rows_total=0),
-        ]
-        progress = AsyncMock()
-        await disp.dispatch(
-            Method.EXECUTE, {"connection_id": conn_id, "query": "SELECT 1"}, progress
-        )
-        progress.assert_any_await("executing", ANY)
 
 
 class _RecordingSource(ListRowSource):

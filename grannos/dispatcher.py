@@ -437,7 +437,20 @@ class Dispatcher:
                 has_more=more,
             )
 
-        out = await self._reconnect_and_retry(conn, run, send_progress)
+        try:
+            out = await run()
+        except ConnectionLostError as exc:
+            # Not run again: the statement may have taken effect before the
+            # link went, and a fresh session lacks whatever the lost one had
+            # done but not committed — running it there could commit half a
+            # transaction.
+            await self._reconnect(conn, send_progress)
+            raise DriverError(
+                f"Lost the connection while running the statement"
+                f"{f' ({exc})' if str(exc) else ''}. Reconnected, but did not "
+                "run it again: it may or may not have taken effect, and any "
+                "uncommitted changes were rolled back."
+            ) from exc
         out.duration_ms = round((time.perf_counter() - t0) * 1000, 3)
         return out
 
@@ -655,18 +668,28 @@ class Dispatcher:
         coro_fn: Callable[[], Awaitable[Any]],
         send_progress: ProgressCallback,
     ) -> Any:
+        """Run `coro_fn`, and once more on a new connection if it lost its own.
+
+        Only for requests that read: a statement is never run again (see
+        :meth:`_handle_execute`).
+        """
         try:
             return await coro_fn()
         except ConnectionLostError:
-            await send_progress("reconnecting", "Connection lost — reconnecting…")
-            # Whatever result was open went down with the connection.
-            await conn.close_result()
-            await conn.driver.reconnect()
+            await self._reconnect(conn, send_progress)
             await send_progress("executing", "Reconnected — executing request…")
             try:
                 return await coro_fn()
             except ConnectionLostError as exc:
                 raise DriverError(str(exc) or "connection lost") from exc
+
+    async def _reconnect(
+        self, conn: Connection, send_progress: ProgressCallback
+    ) -> None:
+        await send_progress("reconnecting", "Connection lost — reconnecting…")
+        # Whatever result was open went down with the connection.
+        await conn.close_result()
+        await conn.driver.reconnect()
 
     def _require_conn(self, params: dict[str, Any]) -> Connection:
         conn_id = params.get("connection_id") or ""

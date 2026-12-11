@@ -13,7 +13,7 @@ import pytest
 from pytest import MonkeyPatch
 
 from grannos.drivers.base import ConnectionLostError, DriverSettings
-from grannos.protocol import ReadResult, Request
+from grannos.protocol import ExploreItem, Request
 from grannos.server import Server
 
 
@@ -200,9 +200,9 @@ class TestHandle:
         mock_driver = AsyncMock()
         mock_driver.DEFAULT_IDLE_TIMEOUT = 0
         mock_driver.TREE_VERSION = 1
-        mock_driver.execute.side_effect = [
+        mock_driver.explore_list.side_effect = [
             ConnectionLostError(),
-            ReadResult(columns=["n"], rows=[[1]], rows_total=1),
+            [ExploreItem(name="t", type="table", expandable=True)],
         ]
         driver_cls = AsyncMock()
         driver_cls.create = AsyncMock(return_value=mock_driver)
@@ -215,17 +215,11 @@ class TestHandle:
             server,
             out,
             id=2,
-            method="execute",
-            params={"connection_id": conn_id, "query": "SELECT 1"},
+            method="explore.list",
+            params={"connection_id": conn_id, "path": []},
         )
         msgs = all_responses(out)
         assert any("progress" in m for m in msgs)
         assert msgs[-1]["result"] == {
-            "columns": ["n"],
-            "rows": [[1]],
-            "rows_total": 1,
-            "duration_ms": ANY,
-            "messages": [],
-            "result_id": None,
-            "has_more": False,
+            "items": [{"name": "t", "type": "table", "expandable": True}]
         }
