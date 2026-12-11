@@ -148,6 +148,15 @@ class PostgresDriver(PostgresMeta, BaseDriver):
     async def disconnect(self) -> None:
         await self._conn.close()
 
+    async def has_uncommitted_changes(self) -> bool:
+        """Whether the user opened a transaction (BEGIN) that is still open.
+
+        Statements otherwise commit on their own. One that failed counts too:
+        nothing in it can be committed, but once the connection is reopened
+        the statements meant for it would each commit on their own.
+        """
+        return self._conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE
+
     async def execute(
         self, query: str, binds: list[Any] | None = None
     ) -> ReadResult | WriteResult:

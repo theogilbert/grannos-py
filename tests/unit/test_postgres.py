@@ -134,6 +134,24 @@ def _make_copy_from_driver(
     return PostgresDriver({}, conn, DriverSettings()), cur, fake_copy
 
 
+class TestHasUncommittedChanges:
+    @pytest.mark.parametrize(
+        ("status", "expected"),
+        [
+            (psycopg.pq.TransactionStatus.IDLE, False),
+            (psycopg.pq.TransactionStatus.INTRANS, True),
+            (psycopg.pq.TransactionStatus.INERROR, True),
+        ],
+    )
+    async def test_reports_a_transaction_left_open(
+        self, status: psycopg.pq.TransactionStatus, expected: bool
+    ) -> None:
+        conn = MagicMock(spec=psycopg.AsyncConnection)
+        conn.info.transaction_status = status
+        driver = PostgresDriver({}, conn, DriverSettings())
+        assert await driver.has_uncommitted_changes() is expected
+
+
 class TestExecuteParams:
     def test_no_binds_passes_none_as_params(self) -> None:
         driver, cur = _make_driver(description=None, rowcount=0)
