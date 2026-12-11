@@ -133,12 +133,15 @@ class TestIdentifierQuoting:
         sql = conn.execute.call_args.args[0]
         assert sql == "SELECT TOP 10 * FROM [dbo].[x]]; DELETE FROM dbo.victim; --]"
 
-    def test_sample_queries_escape_table_and_column_names(self) -> None:
-        conn = MagicMock()
-        driver = SQLServerDriver({}, conn, DriverSettings())
-        cur = conn.cursor.return_value
+    def test_sample_queries_escape_table_and_column_names(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cursor_cls = MagicMock()
+        monkeypatch.setattr(sqlserver, "Cursor", cursor_cls)
+        cur = cursor_cls.return_value
         cur.description = []
         cur.fetchall.return_value = []
+        driver = SQLServerDriver({}, MagicMock(), DriverSettings())
         driver._fetch_sample_rows_sync("dbo", _EVIL)
         driver._fetch_sample_sync("dbo", _EVIL, "c]")
         statements = [c.args[0] for c in cur.execute.call_args_list]
@@ -160,6 +163,38 @@ class TestIdentifierQuoting:
             "CREATE NONCLUSTERED INDEX [i]]] ON [s]]].[t]]] ([k]]] ASC) "
             "INCLUDE ([inc]]])"
         )
+
+
+class TestColumnSamples:
+    @pytest.mark.parametrize(("timeout", "seconds"), [(5.0, 5), (0.5, 1), (0.0, 1)])
+    def test_sample_cursor_times_out_in_whole_seconds(
+        self, monkeypatch: pytest.MonkeyPatch, timeout: float, seconds: int
+    ) -> None:
+        cursor_cls = MagicMock()
+        monkeypatch.setattr(sqlserver, "Cursor", cursor_cls)
+        conn = MagicMock()
+        driver = SQLServerDriver(
+            {}, conn, DriverSettings(column_sample_timeout=timeout)
+        )
+        driver._fetch_sample_rows_sync("dbo", "t")
+        cursor_cls.assert_called_once_with(conn, timeout=seconds)
+        cursor_cls.return_value.close.assert_called_once()
+
+    def test_timed_out_sample_leaves_the_connection_alone(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A sample cancelled from the client would sever the link and roll
+        # back the user's open transaction: the query timeout must do it.
+        cursor_cls = MagicMock()
+        cursor_cls.return_value.execute.side_effect = mssql_python.OperationalError(
+            driver_error="Timeout expired", ddbc_error="Query timeout expired"
+        )
+        monkeypatch.setattr(sqlserver, "Cursor", cursor_cls)
+        link = MagicMock()
+        driver = SQLServerDriver({}, MagicMock(), DriverSettings(), link)
+        assert asyncio.run(driver._fetch_samples("dbo", "t")) == {}
+        assert asyncio.run(driver._fetch_sample("dbo", "t", "c")) == []
+        link.sever.assert_not_called()
 
 
 class TestConnectionLostTranslation:

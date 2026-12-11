@@ -1,8 +1,8 @@
 """SQL Server driver — requires: pip install mssql-python"""
 
-import asyncio
 import dataclasses
 import logging
+import math
 import os
 import socket
 import stat
@@ -11,6 +11,7 @@ from collections.abc import Callable, Sequence
 from typing import Any, TypeVar
 
 import mssql_python
+from mssql_python.cursor import Cursor
 
 from ...log import log_query
 from ..comments import blank_comments, first_word
@@ -859,17 +860,21 @@ class SQLServerDriver(SQLServerMeta, BaseDriver):
             index_cols.setdefault(idx_name, set()).add(col_name)
         return {next(iter(cols)) for cols in index_cols.values() if len(cols) == 1}
 
+    # The samples are bounded by the query timeout of their cursor rather than
+    # by asyncio.wait_for: cancelling a statement on this driver means cutting
+    # the connection (see _sever_link), which would roll back the transaction
+    # the user has open just because a table was slow to sample. A query
+    # timeout makes the ODBC driver cancel the statement alone, and the session
+    # carries on. For the same reason they run without an interrupt, so that
+    # cancelling the request waits out the (bounded) sample instead.
+
     async def _fetch_sample(self, schema: str, table: str, col_name: str) -> list[Any]:
-        try:
-            return await asyncio.wait_for(
-                self._run(self._fetch_sample_sync, schema, table, col_name),
-                timeout=self._settings.column_sample_timeout,
-            )
-        except TimeoutError:
-            return []
+        return await run_blocking(
+            lambda: self._fetch_sample_sync(schema, table, col_name)
+        )
 
     def _fetch_sample_sync(self, schema: str, table: str, col_name: str) -> list[Any]:
-        cur = self._conn.cursor()
+        cur = self._sample_cursor()
         col = _quote(col_name)
         try:
             _exec(
@@ -878,34 +883,43 @@ class SQLServerDriver(SQLServerMeta, BaseDriver):
                 f" (SELECT DISTINCT {col} FROM {_quote(schema)}.{_quote(table)}"
                 f"  WHERE {col} IS NOT NULL) AS _s",
             )
-            return [row[0] for row in cur.fetchall()]  # ty: ignore[missing-argument]
+            return [row[0] for row in cur.fetchall()]
         except Exception:
             return []
+        finally:
+            cur.close()
 
     async def _fetch_samples(self, schema: str, table: str) -> dict[str, list[Any]]:
-        try:
-            columns, rows = await asyncio.wait_for(
-                self._run(self._fetch_sample_rows_sync, schema, table),
-                timeout=self._settings.column_sample_timeout,
-            )
-        except TimeoutError:
-            return {}
+        columns, rows = await run_blocking(
+            lambda: self._fetch_sample_rows_sync(schema, table)
+        )
         return build_column_samples(columns, rows, self._settings.column_sample_size)
 
     def _fetch_sample_rows_sync(
         self, schema: str, table: str
     ) -> tuple[list[str], list[tuple]]:
-        cur = self._conn.cursor()
+        cur = self._sample_cursor()
         try:
             _exec(
                 cur,
                 f"SELECT TOP {SAMPLE_SCAN_ROWS} * FROM {_quote(schema)}.{_quote(table)}",
             )
             columns = [d[0] for d in cur.description or []]
-            rows = cur.fetchall()  # ty: ignore[missing-argument]
+            rows = cur.fetchall()
             return columns, [tuple(r) for r in rows]
         except Exception:
             return [], []
+        finally:
+            cur.close()
+
+    def _sample_cursor(self) -> Any:
+        """A cursor whose statements time out after the sample timeout.
+
+        ODBC counts the timeout in whole seconds, and 0 means none, so it is
+        rounded up to at least one.
+        """
+        seconds = max(1, math.ceil(self._settings.column_sample_timeout))
+        return Cursor(self._conn, timeout=seconds)
 
     async def _run(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         return await run_blocking(lambda: fn(*args, **kwargs), self._sever_link)
