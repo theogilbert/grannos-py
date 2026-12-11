@@ -526,6 +526,17 @@ class BaseDriver(DriverMeta, ABC):
         """Close the database connection."""
         ...
 
+    async def has_uncommitted_changes(self) -> bool:
+        """Whether closing the connection now would roll back changes the
+        user made and has not committed.
+
+        Asked by the idle timer before it closes the connection, so that the
+        next statement is refused instead of running in a new session that has
+        silently lost them. Called with no request running. The default suits a
+        driver whose every statement commits on its own.
+        """
+        return False
+
     @abstractmethod
     async def execute(self, query: str, binds: list[Any]) -> ReadResult | WriteResult:
         """Run a database query and return the result.

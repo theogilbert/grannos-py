@@ -117,6 +117,9 @@ class Connection:
         self._idle_closed = False
         """Set once the idle timer has closed the driver's connection, which
         the next request reopens before it runs."""
+        self._lost_changes_after: float | None = None
+        """The idle timeout that closed the connection while it held
+        uncommitted changes, until the next execute reports them lost."""
 
     def reset_cache(self, path: list[str]) -> None:
         self.driver.reset_cache(path)
@@ -169,14 +172,44 @@ class Connection:
             await self.driver.reconnect()
             self._idle_closed = False
 
+    def check_no_lost_changes(self) -> None:
+        """Refuse the statement about to run, once, if the idle timer closed
+        the connection while it held uncommitted changes.
+
+        The close rolled them back. Running the next statement in the new
+        session regardless could commit it without the rest of its
+        transaction, and the user would never learn the rest was gone.
+
+        Raises:
+            DriverError: If the changes were lost since the last execute.
+        """
+        timeout, self._lost_changes_after = self._lost_changes_after, None
+        if timeout is not None:
+            raise DriverError(
+                f"The connection was closed after {timeout:g}s idle while it "
+                "held uncommitted changes, which were rolled back. It has been "
+                "reopened, but this statement was not run: run it again to go "
+                "on in a new transaction."
+            )
+
     async def _on_idle_expire(self, timeout: float) -> None:
         # Held for the whole close, so a request arriving meanwhile waits for
         # it to finish instead of running on a connection being closed.
         async with self._semaphore:
             logger.info(f"Connection {self.id} idle for {timeout}s — closing")
             await self.close_result()
+            try:
+                lost = await self.driver.has_uncommitted_changes()
+            except Exception as exc:
+                logger.warning(
+                    f"Could not tell if connection {self.id} has "
+                    f"uncommitted changes, assuming it has: {exc}"
+                )
+                lost = True
             await self.driver.disconnect()
             self._idle_closed = True
+            if lost:
+                self._lost_changes_after = timeout
         if self._send_event:
             await self._send_event(
                 Event(
@@ -389,6 +422,7 @@ class Dispatcher:
         query: str = self._require_param(params, "query")
         binds: list[Any] = params.get("params") or []
         page_size = _parse_count(params.get("page_size"), "page_size")
+        conn.check_no_lost_changes()
         await conn.close_result()
         t0 = time.perf_counter()
 

@@ -65,6 +65,7 @@ async def connect(dispatcher: Dispatcher, params: dict[str, Any] | None = None) 
 def _make_mock_driver() -> AsyncMock:
     d = AsyncMock()
     d.DEFAULT_IDLE_TIMEOUT = 600
+    d.has_uncommitted_changes.return_value = False
     d.TREE_VERSION = 1
     d.FIND_PATHS = {}
     d.execute.return_value = ReadResult(columns=[], rows=[], rows_total=0)
@@ -1431,6 +1432,68 @@ class TestIdleTimeout:
             noop_progress,
         )
         assert calls == ["reconnect", "execute", "execute"]
+
+    async def _idle_close(self, dispatcher: Dispatcher) -> str:
+        r = await dispatcher.dispatch(
+            Method.CONNECT, {"driver": "mock", "idle_timeout": 0.05}, noop_progress
+        )
+        assert isinstance(r, ConnectResult)
+        await asyncio.sleep(0.15)
+        return r.connection_id
+
+    async def test_lost_uncommitted_changes_should_refuse_the_next_execute_once(
+        self, dispatcher: Dispatcher, mock_driver: AsyncMock
+    ) -> None:
+        mock_driver.has_uncommitted_changes.return_value = True
+        conn_id = await self._idle_close(dispatcher)
+        params = {"connection_id": conn_id, "query": "INSERT INTO t VALUES (2)"}
+        with pytest.raises(
+            DriverError, match="uncommitted changes, which were rolled back"
+        ):
+            await dispatcher.dispatch(Method.EXECUTE, params, noop_progress)
+        mock_driver.execute.assert_not_awaited()
+        mock_driver.reconnect.assert_awaited_once()
+        await dispatcher.dispatch(Method.EXECUTE, params, noop_progress)
+        mock_driver.execute.assert_awaited_once()
+
+    async def test_lost_uncommitted_changes_should_still_be_reported_after_explore(
+        self, dispatcher: Dispatcher, mock_driver: AsyncMock
+    ) -> None:
+        mock_driver.has_uncommitted_changes.return_value = True
+        conn_id = await self._idle_close(dispatcher)
+        await dispatcher.dispatch(
+            Method.EXPLORE_LIST, {"connection_id": conn_id, "path": []}, noop_progress
+        )
+        with pytest.raises(DriverError, match="rolled back"):
+            await dispatcher.dispatch(
+                Method.EXECUTE,
+                {"connection_id": conn_id, "query": "COMMIT"},
+                noop_progress,
+            )
+
+    async def test_idle_close_without_uncommitted_changes_should_not_refuse_execute(
+        self, dispatcher: Dispatcher, mock_driver: AsyncMock
+    ) -> None:
+        conn_id = await self._idle_close(dispatcher)
+        await dispatcher.dispatch(
+            Method.EXECUTE,
+            {"connection_id": conn_id, "query": "SELECT 1"},
+            noop_progress,
+        )
+        mock_driver.execute.assert_awaited_once()
+
+    async def test_failing_uncommitted_changes_check_should_assume_changes_were_lost(
+        self, dispatcher: Dispatcher, mock_driver: AsyncMock
+    ) -> None:
+        mock_driver.has_uncommitted_changes.side_effect = DriverError("link down")
+        conn_id = await self._idle_close(dispatcher)
+        mock_driver.disconnect.assert_awaited_once()
+        with pytest.raises(DriverError, match="rolled back"):
+            await dispatcher.dispatch(
+                Method.EXECUTE,
+                {"connection_id": conn_id, "query": "SELECT 1"},
+                noop_progress,
+            )
 
     async def test_request_waits_for_an_idle_close_in_progress(
         self, dispatcher: Dispatcher, mock_driver: AsyncMock

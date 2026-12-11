@@ -74,6 +74,9 @@ class CachingDriver(BaseDriver):
     async def disconnect(self) -> None:
         await self._inner.disconnect()
 
+    async def has_uncommitted_changes(self) -> bool:
+        return await self._inner.has_uncommitted_changes()
+
     async def execute(self, query: str, binds: list[Any]) -> ReadResult | WriteResult:
         return await self._inner.execute(query, binds)
 

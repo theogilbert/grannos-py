@@ -311,6 +311,12 @@ class TestDelegation:
         await driver.disconnect()
         inner.disconnect.assert_awaited_once()
 
+    async def test_has_uncommitted_changes_delegates(
+        self, driver: CachingDriver, inner: AsyncMock
+    ) -> None:
+        inner.has_uncommitted_changes.return_value = True
+        assert await driver.has_uncommitted_changes() is True
+
     async def test_set_session_delegates(
         self, driver: CachingDriver, inner: AsyncMock
     ) -> None:
