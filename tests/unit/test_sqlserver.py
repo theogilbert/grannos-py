@@ -18,10 +18,12 @@ from grannos.drivers.sqlserver import driver as sqlserver
 from grannos.drivers.sqlserver.driver import (
     SQLServerDriver,
     _connect_tracking_link,
+    _build_sqlserver_ddl,
     _Link,
+    _quote,
     _render_lob,
 )
-from grannos.protocol import LobPlaceholder, ReadResult
+from grannos.protocol import IndexKeyField, LobPlaceholder, ReadResult
 
 
 def _closed_connection_error() -> mssql_python.InterfaceError:
@@ -108,6 +110,56 @@ class TestExecutePaging:
         assert isinstance(result, ReadResult)
         assert result.source is None
         assert result.rows == [[1], [2]]
+
+
+_EVIL = "x]; DELETE FROM dbo.victim; --"
+"""A table name that, bracketed without escaping, ends the identifier and runs
+its own statement."""
+
+
+class TestIdentifierQuoting:
+    def test_quote_doubles_closing_brackets(self) -> None:
+        assert _quote("a]b") == "[a]]b]"
+        assert _quote("plain") == "[plain]"
+
+    def test_preview_escapes_the_table_name(self) -> None:
+        cur = MagicMock()
+        cur.description = [("ID",)]
+        cur.fetchmany.return_value = []
+        conn = MagicMock()
+        conn.execute.return_value = cur
+        driver = SQLServerDriver({}, conn, DriverSettings())
+        asyncio.run(driver.explore_preview(["dbo", _EVIL]))
+        sql = conn.execute.call_args.args[0]
+        assert sql == "SELECT TOP 10 * FROM [dbo].[x]]; DELETE FROM dbo.victim; --]"
+
+    def test_sample_queries_escape_table_and_column_names(self) -> None:
+        conn = MagicMock()
+        driver = SQLServerDriver({}, conn, DriverSettings())
+        cur = conn.cursor.return_value
+        cur.description = []
+        cur.fetchall.return_value = []
+        driver._fetch_sample_rows_sync("dbo", _EVIL)
+        driver._fetch_sample_sync("dbo", _EVIL, "c]")
+        statements = [c.args[0] for c in cur.execute.call_args_list]
+        assert statements[0].endswith(" FROM [dbo].[x]]; DELETE FROM dbo.victim; --]")
+        assert "SELECT DISTINCT [c]]] FROM [dbo].[x]]; DELETE" in statements[1]
+
+    def test_index_ddl_escapes_every_name(self) -> None:
+        ddl = _build_sqlserver_ddl(
+            "i]",
+            "s]",
+            "t]",
+            "NONCLUSTERED",
+            False,
+            [IndexKeyField(name="k]", direction="asc")],
+            ["inc]"],
+            None,
+        )
+        assert ddl == (
+            "CREATE NONCLUSTERED INDEX [i]]] ON [s]]].[t]]] ([k]]] ASC) "
+            "INCLUDE ([inc]]])"
+        )
 
 
 class TestConnectionLostTranslation:

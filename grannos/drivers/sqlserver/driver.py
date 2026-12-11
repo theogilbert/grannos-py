@@ -380,7 +380,9 @@ class SQLServerDriver(SQLServerMeta, BaseDriver):
         match path:
             case [schema, table]:
                 result = await read_all(
-                    await self.execute(f"SELECT TOP 10 * FROM [{schema}].[{table}]", [])
+                    await self.execute(
+                        f"SELECT TOP 10 * FROM {_quote(schema)}.{_quote(table)}", []
+                    )
                 )
                 return result if isinstance(result, ReadResult) else None
             case _:
@@ -868,12 +870,13 @@ class SQLServerDriver(SQLServerMeta, BaseDriver):
 
     def _fetch_sample_sync(self, schema: str, table: str, col_name: str) -> list[Any]:
         cur = self._conn.cursor()
+        col = _quote(col_name)
         try:
             _exec(
                 cur,
-                f"SELECT TOP {self._settings.column_sample_size} [{col_name}] FROM"
-                f" (SELECT DISTINCT [{col_name}] FROM [{schema}].[{table}]"
-                f"  WHERE [{col_name}] IS NOT NULL) AS _s",
+                f"SELECT TOP {self._settings.column_sample_size} {col} FROM"
+                f" (SELECT DISTINCT {col} FROM {_quote(schema)}.{_quote(table)}"
+                f"  WHERE {col} IS NOT NULL) AS _s",
             )
             return [row[0] for row in cur.fetchall()]  # ty: ignore[missing-argument]
         except Exception:
@@ -894,7 +897,10 @@ class SQLServerDriver(SQLServerMeta, BaseDriver):
     ) -> tuple[list[str], list[tuple]]:
         cur = self._conn.cursor()
         try:
-            _exec(cur, f"SELECT TOP {SAMPLE_SCAN_ROWS} * FROM [{schema}].[{table}]")
+            _exec(
+                cur,
+                f"SELECT TOP {SAMPLE_SCAN_ROWS} * FROM {_quote(schema)}.{_quote(table)}",
+            )
             columns = [d[0] for d in cur.description or []]
             rows = cur.fetchall()  # ty: ignore[missing-argument]
             return columns, [tuple(r) for r in rows]
@@ -1050,6 +1056,17 @@ def _maybe_raise_connection_lost(exc: Exception) -> None:
         raise ConnectionLostError(str(exc)) from exc
 
 
+def _quote(name: str) -> str:
+    """*name* as a bracket-delimited identifier, its own ``]`` doubled.
+
+    Names come from the catalog, where anyone able to create a table chooses
+    them: left as they are, a ``]`` in one would end the identifier, and the
+    rest of the name would run as SQL — a batch of its own — in the session of
+    whoever previewed or described the table.
+    """
+    return "[" + name.replace("]", "]]") + "]"
+
+
 def _render_lob(
     register_lob: Callable[[bytes | str, str], LobPlaceholder], value: Any
 ) -> Any:
@@ -1084,12 +1101,12 @@ def _build_sqlserver_ddl(
     if is_unique:
         parts.append("UNIQUE")
     parts.append(td)
-    parts.append(f"INDEX [{index_name}]")
-    parts.append(f"ON [{schema}].[{table}]")
-    col_list = ", ".join(f"[{f.name}] {f.direction.upper()}" for f in fields)
+    parts.append(f"INDEX {_quote(index_name)}")
+    parts.append(f"ON {_quote(schema)}.{_quote(table)}")
+    col_list = ", ".join(f"{_quote(f.name)} {f.direction.upper()}" for f in fields)
     parts.append(f"({col_list})")
     if included:
-        parts.append("INCLUDE (" + ", ".join(f"[{c}]" for c in included) + ")")
+        parts.append("INCLUDE (" + ", ".join(_quote(c) for c in included) + ")")
     if condition:
         parts.append(f"WHERE {condition}")
     return " ".join(parts)
