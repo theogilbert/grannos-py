@@ -197,6 +197,87 @@ class TestColumnSamples:
         link.sever.assert_not_called()
 
 
+class TestHasUncommittedChanges:
+    def _driver(
+        self,
+        trancount: int = 1,
+        description: list | None = None,
+        autocommit: bool = False,
+    ) -> tuple[SQLServerDriver, MagicMock]:
+        conn = MagicMock()
+        conn.execute.return_value.description = description
+        conn.execute.return_value.rowcount = 1
+        conn.cursor.return_value.fetchone.return_value = (trancount,)
+        params = {"applicationIntent": "READ_ONLY" if autocommit else "READ_WRITE"}
+        return SQLServerDriver(params, conn, DriverSettings()), conn
+
+    def _run(self, driver: SQLServerDriver, *statements: str) -> bool:
+        async def go() -> bool:
+            for statement in statements:
+                await driver.execute(statement, [])
+            return await driver.has_uncommitted_changes()
+
+        return asyncio.run(go())
+
+    def test_no_statement_means_no_changes(self) -> None:
+        assert self._run(self._driver()[0]) is False
+
+    def test_write_is_uncommitted(self) -> None:
+        assert self._run(self._driver()[0], "UPDATE t SET n = 1") is True
+
+    def test_select_is_not_a_change(self) -> None:
+        driver, _ = self._driver(description=[("N",)])
+        assert self._run(driver, "SELECT n FROM t") is False
+
+    def test_select_into_is_a_change(self) -> None:
+        assert self._run(self._driver()[0], "SELECT * INTO t2 FROM t") is True
+
+    @pytest.mark.parametrize(
+        "statement",
+        ["COMMIT", "commit;", "ROLLBACK", "COMMIT TRANSACTION", "ROLLBACK WORK"],
+    )
+    def test_ending_the_transaction_clears_earlier_changes(
+        self, statement: str
+    ) -> None:
+        driver, _ = self._driver()
+        assert self._run(driver, "UPDATE t SET n = 1", statement) is False
+
+    def test_commit_followed_by_a_write_is_a_change(self) -> None:
+        driver, _ = self._driver()
+        assert self._run(driver, "COMMIT; DELETE FROM t") is True
+
+    def test_rollback_to_a_savepoint_keeps_earlier_changes(self) -> None:
+        driver, _ = self._driver()
+        assert self._run(driver, "UPDATE t SET n = 1", "ROLLBACK TRAN sp1") is True
+
+    def test_autocommitted_write_is_committed(self) -> None:
+        driver, _ = self._driver(trancount=0, autocommit=True)
+        assert self._run(driver, "UPDATE t SET n = 1") is False
+
+    def test_write_in_an_explicit_transaction_under_autocommit_is_uncommitted(
+        self,
+    ) -> None:
+        driver, _ = self._driver(trancount=1, autocommit=True)
+        assert self._run(driver, "BEGIN TRAN", "UPDATE t SET n = 1") is True
+
+    def test_reconnect_clears_earlier_changes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        driver, conn = self._driver()
+
+        async def reopen(_params: object) -> tuple[MagicMock, None]:
+            return conn, None
+
+        monkeypatch.setattr(SQLServerDriver, "_open", staticmethod(reopen))
+
+        async def go() -> bool:
+            await driver.execute("DELETE FROM t", [])
+            await driver.reconnect()
+            return await driver.has_uncommitted_changes()
+
+        assert asyncio.run(go()) is False
+
+
 class TestConnectionLostTranslation:
     def test_execute_raises_connection_lost(self) -> None:
         conn = MagicMock()

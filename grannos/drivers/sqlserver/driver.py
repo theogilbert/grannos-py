@@ -4,6 +4,7 @@ import dataclasses
 import logging
 import math
 import os
+import re
 import socket
 import stat
 import threading
@@ -120,6 +121,10 @@ class SQLServerDriver(SQLServerMeta, BaseDriver):
         self._conn = conn
         self._link = link
         """The socket under `_conn`, severed to abort a cancelled statement."""
+        self._may_have_written = False
+        """Whether a statement of the user's may have written since their last
+        COMMIT or ROLLBACK."""
+        self._autocommit = _autocommits(params)
 
     @classmethod
     async def create(
@@ -138,6 +143,28 @@ class SQLServerDriver(SQLServerMeta, BaseDriver):
 
     async def reconnect(self) -> None:
         self._conn, self._link = await self._open(self.params)
+        self._may_have_written = False
+
+    async def has_uncommitted_changes(self) -> bool:
+        """Whether a statement that may have written ran since the last COMMIT
+        or ROLLBACK, in a transaction still open.
+
+        With autocommit on, only a BEGIN TRANSACTION opens one, and
+        @@TRANCOUNT says whether it still is. With it off, @@TRANCOUNT is
+        1 throughout — the ODBC driver keeps a transaction open even on a
+        fresh connection — so the statements the user ran have to tell.
+        """
+        if not self._may_have_written:
+            return False
+        if not self._autocommit:
+            return True
+        return await self._run(self._open_transactions_sync) > 0
+
+    def _open_transactions_sync(self) -> int:
+        cur = self._conn.cursor()
+        _exec(cur, "SELECT @@TRANCOUNT")  # reads no table: opens no transaction
+        row = cur.fetchone()  # ty: ignore[missing-argument]
+        return row[0] if row else 0
 
     async def disconnect(self) -> None:
         try:
@@ -159,7 +186,7 @@ class SQLServerDriver(SQLServerMeta, BaseDriver):
                     pwd=params.get("password", ""),
                     database=params.get("database", ""),
                     intent=intent,
-                    autocommit=intent == _READ_ONLY_INTENT,
+                    autocommit=_autocommits(params),
                     trustservercertificate="yes",
                 ),
                 lambda opened: opened[0].close(),
@@ -190,12 +217,21 @@ class SQLServerDriver(SQLServerMeta, BaseDriver):
 
         check_cancelled()
         log_query(logger, sql)  # the user's own statement: text only, no binds
+        code = blank_comments(sql, line=("--",), block=True, quotes="'\"", escape=None)
+        word = first_word(code)
+        ends_transaction = _END_TRANSACTION_RE.fullmatch(code) is not None
+        if word != "select" and not ends_transaction:
+            # Set before running: a batch that fails part-way may have written.
+            self._may_have_written = True
         cur = self._conn.execute(sql, binds)
+        if ends_transaction:
+            self._may_have_written = False
         if cur.description is None:
+            if word == "select":  # SELECT ... INTO
+                self._may_have_written = True
             return WriteResult(rows_affected=max(cur.rowcount, 0))
         columns = [d[0] for d in cur.description]
-        code = blank_comments(sql, line=("--",), block=True, quotes="'\"", escape=None)
-        if first_word(code) != "select":
+        if word != "select":
             # An OUTPUT clause or a CTE may front a write, and closing its
             # cursor part-way would abort it: read every row now.
             rows = self._fetch_sync(cur, None)
@@ -936,6 +972,21 @@ class SQLServerDriver(SQLServerMeta, BaseDriver):
         """
         if self._link is not None:
             self._link.sever()
+
+
+def _autocommits(params: dict[str, Any]) -> bool:
+    """Whether a connection opened with *params* commits every statement."""
+    return params.get("applicationIntent", "") == _READ_ONLY_INTENT
+
+
+_END_TRANSACTION_RE = re.compile(
+    r"""(?ix)\s*
+    (?: COMMIT (?:\s+(?:TRAN|TRANSACTION|WORK)\b (?:\s+[\w@#]+)?)?
+      | ROLLBACK (?:\s+(?:TRAN|TRANSACTION|WORK)\b)?
+    )\s*;?\s*"""
+)
+"""A statement that is nothing but the end of the transaction. A ROLLBACK
+naming a savepoint is left out: the transaction stays open after it."""
 
 
 _SYSTEM_SCHEMAS = (
