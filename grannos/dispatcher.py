@@ -111,6 +111,9 @@ class Connection:
             self._idle_timer = IdleTimer(timeout, self._on_idle_expire)
         self._semaphore = asyncio.Semaphore(max_concurrency)
         """Limits concurrent access to max_concurrency requests."""
+        self._active = 0
+        """Requests running or waiting for the semaphore: the idle timer is
+        only re-armed once the last of them is done."""
         self.result: OpenResult | None = None
         """The paged result open for execute.fetch, at most one per connection:
         a new execute closes it."""
@@ -151,14 +154,23 @@ class Connection:
         await self.driver.disconnect()
 
     async def __aenter__(self) -> "Connection":
+        self._active += 1
         if self._idle_timer:
             self._idle_timer.cancel()
-        await self._semaphore.acquire()
+        try:
+            await self._semaphore.acquire()
+        except BaseException:  # cancelled while waiting its turn
+            self._request_done()
+            raise
         return self
 
     async def __aexit__(self, *_: object) -> None:
         self._semaphore.release()
-        if self._idle_timer:
+        self._request_done()
+
+    def _request_done(self) -> None:
+        self._active -= 1
+        if self._active == 0 and self._idle_timer:
             self._idle_timer.reset()
 
     async def reopen_if_idle_closed(self) -> None:

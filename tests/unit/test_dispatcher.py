@@ -1495,6 +1495,64 @@ class TestIdleTimeout:
                 noop_progress,
             )
 
+    async def test_timer_does_not_fire_while_a_concurrent_request_is_running(
+        self, tmp_path: pathlib.Path, mock_driver: AsyncMock
+    ) -> None:
+        gate = asyncio.Event()
+
+        async def execute(query: str, binds: list[Any]) -> ReadResult:
+            if query == "slow":
+                await gate.wait()
+            return ReadResult(columns=[], rows=[], rows_total=0)
+
+        mock_driver.execute.side_effect = execute
+        disp = Dispatcher(
+            driver_settings=DriverSettings(), cache_dir=tmp_path, max_concurrency=2
+        )
+        conn_id = await connect(disp, {"driver": "mock", "idle_timeout": 0.05})
+
+        def run(query: str) -> Any:
+            return disp.dispatch(
+                Method.EXECUTE,
+                {"connection_id": conn_id, "query": query},
+                noop_progress,
+            )
+
+        slow = asyncio.create_task(run("slow"))
+        await asyncio.sleep(0.01)
+        await run("fast")
+        await asyncio.sleep(0.15)
+        mock_driver.disconnect.assert_not_awaited()
+        gate.set()
+        await slow
+        await asyncio.sleep(0.15)
+        mock_driver.disconnect.assert_awaited_once()
+
+    async def test_timer_restarts_when_a_waiting_request_is_cancelled(
+        self, dispatcher: Dispatcher, mock_driver: AsyncMock
+    ) -> None:
+        gate = asyncio.Event()
+
+        async def execute(query: str, binds: list[Any]) -> ReadResult:
+            await gate.wait()
+            return ReadResult(columns=[], rows=[], rows_total=0)
+
+        mock_driver.execute.side_effect = execute
+        conn_id = await connect(dispatcher, {"driver": "mock", "idle_timeout": 0.05})
+        params = {"connection_id": conn_id, "query": "SELECT 1"}
+        running = asyncio.create_task(
+            dispatcher.dispatch(Method.EXECUTE, params, noop_progress)
+        )
+        waiting = asyncio.create_task(
+            dispatcher.dispatch(Method.EXECUTE, params, noop_progress)
+        )
+        await asyncio.sleep(0.01)
+        waiting.cancel()
+        gate.set()
+        await running
+        await asyncio.sleep(0.15)
+        mock_driver.disconnect.assert_awaited_once()
+
     async def test_request_waits_for_an_idle_close_in_progress(
         self, dispatcher: Dispatcher, mock_driver: AsyncMock
     ) -> None:
