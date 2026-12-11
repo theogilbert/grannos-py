@@ -222,6 +222,7 @@ class MongoDriver(MongoMeta, BaseDriver):
             raise DriverError(str(exc)) from exc
 
     async def _find(self, db: Any, cmd: dict[str, Any]) -> ReadResult:
+        _check_keys(cmd, _Op.FIND, {"filter", "projection", "sort", "skip", "limit"})
         collection_name = cmd.pop(_Op.FIND)
         filter_ = cmd.pop("filter", {})
         projection = cmd.pop("projection", None)
@@ -245,6 +246,7 @@ class MongoDriver(MongoMeta, BaseDriver):
         return await self._find(db, cmd)
 
     async def _aggregate(self, db: Any, cmd: dict[str, Any]) -> ReadResult:
+        _check_keys(cmd, _Op.AGGREGATE, {"pipeline"})
         col = _collection(db, cmd.pop(_Op.AGGREGATE), _Op.AGGREGATE)
         cursor = await col.aggregate(cmd.pop("pipeline", []))
         return self._cursor_result(cursor)
@@ -338,11 +340,13 @@ class MongoDriver(MongoMeta, BaseDriver):
         )
 
     async def _insert_one(self, db: Any, cmd: dict[str, Any]) -> WriteResult:
+        _check_keys(cmd, _Op.INSERT_ONE, {"document"})
         col = db[cmd.pop(_Op.INSERT_ONE)]
         await col.insert_one(cmd.pop("document", {}))
         return WriteResult(rows_affected=1)
 
     async def _insert_many(self, db: Any, cmd: dict[str, Any]) -> WriteResult:
+        _check_keys(cmd, _Op.INSERT_MANY, {"documents"})
         col = db[cmd.pop(_Op.INSERT_MANY)]
         docs = cmd.pop("documents", [])
         if not docs:
@@ -351,35 +355,44 @@ class MongoDriver(MongoMeta, BaseDriver):
         return WriteResult(rows_affected=len(result.inserted_ids))
 
     async def _update_one(self, db: Any, cmd: dict[str, Any]) -> WriteResult:
+        _check_keys(cmd, _Op.UPDATE_ONE, {"filter", "update", "options"})
+        filter_ = _require_filter(cmd, _Op.UPDATE_ONE)
         col = db[cmd.pop(_Op.UPDATE_ONE)]
         result = await col.update_one(
-            cmd.pop("filter", {}), cmd.pop("update", {}), **_update_options(cmd)
+            filter_, cmd.pop("update", {}), **_update_options(cmd)
         )
         return WriteResult(rows_affected=_rows_updated(result))
 
     async def _update_many(self, db: Any, cmd: dict[str, Any]) -> WriteResult:
+        _check_keys(cmd, _Op.UPDATE_MANY, {"filter", "update", "options"})
+        filter_ = _require_filter(cmd, _Op.UPDATE_MANY)
         col = db[cmd.pop(_Op.UPDATE_MANY)]
         result = await col.update_many(
-            cmd.pop("filter", {}), cmd.pop("update", {}), **_update_options(cmd)
+            filter_, cmd.pop("update", {}), **_update_options(cmd)
         )
         return WriteResult(rows_affected=_rows_updated(result))
 
     async def _replace_one(self, db: Any, cmd: dict[str, Any]) -> WriteResult:
         _check_keys(cmd, _Op.REPLACE_ONE, {"filter", "replacement", "options"})
+        filter_ = _require_filter(cmd, _Op.REPLACE_ONE)
         col = db[cmd.pop(_Op.REPLACE_ONE)]
         result = await col.replace_one(
-            cmd.pop("filter", {}), cmd.pop("replacement", {}), **_update_options(cmd)
+            filter_, cmd.pop("replacement", {}), **_update_options(cmd)
         )
         return WriteResult(rows_affected=_rows_updated(result))
 
     async def _delete_one(self, db: Any, cmd: dict[str, Any]) -> WriteResult:
+        _check_keys(cmd, _Op.DELETE_ONE, {"filter"})
+        filter_ = _require_filter(cmd, _Op.DELETE_ONE)
         col = db[cmd.pop(_Op.DELETE_ONE)]
-        result = await col.delete_one(cmd.pop("filter", {}))
+        result = await col.delete_one(filter_)
         return WriteResult(rows_affected=result.deleted_count)
 
     async def _delete_many(self, db: Any, cmd: dict[str, Any]) -> WriteResult:
+        _check_keys(cmd, _Op.DELETE_MANY, {"filter"})
+        filter_ = _require_filter(cmd, _Op.DELETE_MANY)
         col = db[cmd.pop(_Op.DELETE_MANY)]
-        result = await col.delete_many(cmd.pop("filter", {}))
+        result = await col.delete_many(filter_)
         return WriteResult(rows_affected=result.deleted_count)
 
     async def _find_one_and_update(self, db: Any, cmd: dict[str, Any]) -> ReadResult:
@@ -406,12 +419,13 @@ class MongoDriver(MongoMeta, BaseDriver):
         if change is not None:
             allowed |= {change, "upsert", "returnDocument"}
         _check_keys(cmd, op, allowed)
+        filter_ = _require_filter(cmd, op)
         col = db[cmd.pop(op)]
         kwargs: dict[str, Any] = {"projection": cmd.pop("projection", None)}
         if sort := cmd.pop("sort", None):
             kwargs["sort"] = list(sort.items())
         if change is None:
-            doc = await col.find_one_and_delete(cmd.pop("filter", {}), **kwargs)
+            doc = await col.find_one_and_delete(filter_, **kwargs)
         else:
             returned = cmd.pop("returnDocument", "before")
             if returned not in ("before", "after"):
@@ -424,7 +438,7 @@ class MongoDriver(MongoMeta, BaseDriver):
                 else col.find_one_and_replace
             )
             doc = await method(
-                cmd.pop("filter", {}),
+                filter_,
                 cmd.pop(change, {}),
                 upsert=cmd.pop("upsert", False),
                 return_document=ReturnDocument.AFTER
@@ -435,11 +449,13 @@ class MongoDriver(MongoMeta, BaseDriver):
         return _docs_to_result(self._register_lob, [doc] if doc is not None else [])
 
     async def _create_collection(self, db: Any, cmd: dict[str, Any]) -> WriteResult:
+        _check_keys(cmd, _Op.CREATE_COLLECTION, {"options"})
         name = cmd.pop(_Op.CREATE_COLLECTION)
         await db.create_collection(name, **cmd.pop("options", {}))
         return WriteResult(rows_affected=1)
 
     async def _drop_collection(self, db: Any, cmd: dict[str, Any]) -> WriteResult:
+        _check_keys(cmd, _Op.DROP_COLLECTION, set())
         await db.drop_collection(cmd.pop(_Op.DROP_COLLECTION))
         return WriteResult(rows_affected=1)
 
@@ -453,6 +469,7 @@ class MongoDriver(MongoMeta, BaseDriver):
         return WriteResult(rows_affected=1)
 
     async def _create_index(self, db: Any, cmd: dict[str, Any]) -> WriteResult:
+        _check_keys(cmd, _Op.CREATE_INDEX, {"keys", "options"})
         col = db[cmd.pop(_Op.CREATE_INDEX)]
         await col.create_index(
             list(cmd.pop("keys", {}).items()), **cmd.pop("options", {})
@@ -460,6 +477,7 @@ class MongoDriver(MongoMeta, BaseDriver):
         return WriteResult(rows_affected=1)
 
     async def _drop_index(self, db: Any, cmd: dict[str, Any]) -> WriteResult:
+        _check_keys(cmd, _Op.DROP_INDEX, {"name"})
         col = db[cmd.pop(_Op.DROP_INDEX)]
         await col.drop_index(cmd.pop("name"))
         return WriteResult(rows_affected=1)
@@ -702,8 +720,8 @@ class MongoDriver(MongoMeta, BaseDriver):
 
 def _check_keys(cmd: dict[str, Any], op: _Op, allowed: set[str]) -> None:
     """Reject keys `op` doesn't take, rather than silently ignore them — a
-    misspelt `filter` (or the native command's `query`) would otherwise count
-    or rewrite the whole collection."""
+    misspelt `filter` (or the native command's `query`) would otherwise count,
+    rewrite or delete the whole collection."""
     unknown = cmd.keys() - allowed - {op}
     if unknown:
         accepted = ", ".join(f'"{k}"' for k in sorted(allowed)) or "nothing else"
@@ -711,6 +729,20 @@ def _check_keys(cmd: dict[str, Any], op: _Op, allowed: set[str]) -> None:
             f'"{op}" does not take {", ".join(f"{k!r}" for k in sorted(unknown))} '
             f"(it accepts {accepted})"
         )
+
+
+def _require_filter(cmd: dict[str, Any], op: _Op) -> Any:
+    """Pop the `filter` a write needs, refusing to default it.
+
+    An empty filter matches every document, so a write that left it out — or
+    misspelt it, which :func:`_check_keys` catches first — would otherwise
+    change or delete the whole collection. `{}` still does, when written out.
+    """
+    if "filter" not in cmd:
+        raise DriverError(
+            f'"{op}" requires a "filter" — write "filter": {{}} to match every document'
+        )
+    return cmd.pop("filter")
 
 
 def _collection(db: Any, name: str, op: _Op) -> Any:

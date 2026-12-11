@@ -81,6 +81,9 @@ returns one row per distinct value of `key`, a dotted path for a nested field.
 {"replaceOne": "users", "db": "mydb", "filter": {"name": "Alice"}, "replacement": {"name": "Alice", "age": 32}}
 ```
 
+Updates, replaces and deletes require `filter`; write `"filter": {}` to match
+every document. Keys an operation doesn't take are rejected, not ignored.
+
 `updateOne`, `updateMany`, and `replaceOne` take an optional `options` object:
 `upsert`, `arrayFilters`, `hint`, `collation`.
 

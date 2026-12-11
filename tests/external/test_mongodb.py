@@ -424,7 +424,12 @@ class TestExecuteFindOneAnd:
         )
         result = await read_all(
             await driver.execute(
-                _cmd(findOneAndDelete="users", sort={"age": -1}, projection={"_id": 0}),
+                _cmd(
+                    findOneAndDelete="users",
+                    filter={},
+                    sort={"age": -1},
+                    projection={"_id": 0},
+                ),
                 [],
             )
         )

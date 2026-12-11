@@ -592,10 +592,12 @@ reply as one row:
 {"runCommand": {"explain": {"find": "orders", "filter": {"status": "open"}}}, "db": "mydb"}
 ```
 
-A command holds exactly one operation key. `findOne`, the counts, `distinct`,
-`replaceOne`, the `findOneAnd*` family, `renameCollection`, and `runCommand`
-reject keys they don't take rather than ignore them, so a native-style
-`"query"` in place of `"filter"` fails instead of counting the whole collection.
+A command holds exactly one operation key, and every operation rejects keys it
+doesn't take rather than ignore them, so a native-style `"query"` (or a
+misspelt `"filter"`) fails instead of counting, updating or deleting the whole
+collection. The writes that select documents — `updateOne`, `updateMany`,
+`replaceOne`, `deleteOne`, `deleteMany` and the `findOneAnd*` family — also
+require `filter`: write `"filter": {}` to match every document.
 
 Results are flattened with dot-notation column names (`address.city`,
 `address.zip`).

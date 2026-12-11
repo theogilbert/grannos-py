@@ -501,6 +501,71 @@ class TestExecuteCommandValidation:
             )
         col.count_documents.assert_not_awaited()
 
+    async def test_delete_many_rejects_misspelt_filter(self) -> None:
+        client, _, col = _open_client()
+        col.delete_many = AsyncMock()
+        with pytest.raises(DriverError, match="does not take 'fitler'"):
+            await _make_driver(client).execute(
+                '{"deleteMany": "users", "db": "mydb", "fitler": {"_id": 1}}', []
+            )
+        col.delete_many.assert_not_awaited()
+
+    async def test_update_many_rejects_native_query_key(self) -> None:
+        client, _, col = _open_client()
+        col.update_many = AsyncMock()
+        with pytest.raises(DriverError, match="does not take 'query'"):
+            await _make_driver(client).execute(
+                '{"updateMany": "users", "db": "mydb", "query": {"_id": 1}, '
+                '"update": {"$set": {"n": 1}}}',
+                [],
+            )
+        col.update_many.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            '{"deleteOne": "users", "db": "mydb"}',
+            '{"deleteMany": "users", "db": "mydb"}',
+            '{"updateOne": "users", "db": "mydb", "update": {"$set": {"n": 1}}}',
+            '{"updateMany": "users", "db": "mydb", "update": {"$set": {"n": 1}}}',
+            '{"replaceOne": "users", "db": "mydb", "replacement": {"n": 1}}',
+            '{"findOneAndDelete": "users", "db": "mydb"}',
+            '{"findOneAndUpdate": "users", "db": "mydb", "update": {"$set": {"n": 1}}}',
+        ],
+    )
+    async def test_write_without_filter_is_rejected(self, command: str) -> None:
+        driver = _make_driver(_open_client()[0])
+        with pytest.raises(DriverError, match='requires a "filter"'):
+            await driver.execute(command, [])
+
+    async def test_delete_many_with_empty_filter_deletes_everything(self) -> None:
+        client, _, col = _open_client()
+        col.delete_many = AsyncMock(return_value=MagicMock(deleted_count=3))
+        result = await _make_driver(client).execute(
+            '{"deleteMany": "users", "db": "mydb", "filter": {}}', []
+        )
+        col.delete_many.assert_awaited_once_with({})
+        assert isinstance(result, WriteResult)
+        assert result.rows_affected == 3
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            '{"find": "users", "db": "mydb", "query": {}}',
+            '{"aggregate": "users", "db": "mydb", "stages": []}',
+            '{"insertOne": "users", "db": "mydb", "doc": {}}',
+            '{"insertMany": "users", "db": "mydb", "docs": []}',
+            '{"createCollection": "users", "db": "mydb", "capped": true}',
+            '{"dropCollection": "users", "db": "mydb", "force": true}',
+            '{"createIndex": "users", "db": "mydb", "key": {"a": 1}}',
+            '{"dropIndex": "users", "db": "mydb", "index": "a_1"}',
+        ],
+    )
+    async def test_unknown_key_is_rejected(self, command: str) -> None:
+        driver = _make_driver(_open_client()[0])
+        with pytest.raises(DriverError, match="does not take"):
+            await driver.execute(command, [])
+
     async def test_distinct_requires_key(self) -> None:
         driver = _make_driver(_open_client()[0])
         with pytest.raises(DriverError, match='requires a "key"'):
@@ -510,8 +575,8 @@ class TestExecuteCommandValidation:
         driver = _make_driver(_open_client()[0])
         with pytest.raises(DriverError, match="returnDocument"):
             await driver.execute(
-                '{"findOneAndUpdate": "users", "db": "mydb", "update": {}, '
-                '"returnDocument": "later"}',
+                '{"findOneAndUpdate": "users", "db": "mydb", "filter": {}, '
+                '"update": {}, "returnDocument": "later"}',
                 [],
             )
 
@@ -542,7 +607,7 @@ class TestExecuteUpdateOptions:
         driver = _make_driver(_open_client()[0])
         with pytest.raises(DriverError, match="Unsupported update options"):
             await driver.execute(
-                '{"updateMany": "users", "db": "mydb", "update": {}, '
+                '{"updateMany": "users", "db": "mydb", "filter": {}, "update": {}, '
                 '"options": {"multi": true}}',
                 [],
             )
