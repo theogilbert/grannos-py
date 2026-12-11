@@ -137,5 +137,6 @@ carrying the line and column of the offending token.
 
 Writes are not auto-committed. Run `COMMIT` (or `ROLLBACK`)
 explicitly — anything uncommitted is lost when the connection closes, including
-after an idle timeout.
+after an idle timeout. The statement run after an idle timeout has rolled back
+uncommitted changes fails, saying so, rather than go on in a new transaction.
 """

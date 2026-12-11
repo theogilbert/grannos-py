@@ -510,6 +510,17 @@ class TestReconnectReplaysSessionStatements:
             asyncio.run(driver.reconnect())
 
 
+class TestHasUncommittedChanges:
+    @pytest.mark.parametrize("in_progress", [True, False])
+    def test_reports_whether_a_transaction_is_in_progress(
+        self, in_progress: bool
+    ) -> None:
+        conn = MagicMock(spec=oracledb.AsyncConnection)
+        conn.transaction_in_progress = in_progress
+        driver = OracleDriver({}, conn, True, DriverSettings())
+        assert asyncio.run(driver.has_uncommitted_changes()) is in_progress
+
+
 class TestDisconnect:
     def test_closes_connection(self) -> None:
         conn = MagicMock(spec=oracledb.AsyncConnection)

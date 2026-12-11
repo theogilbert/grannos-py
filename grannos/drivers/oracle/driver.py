@@ -186,6 +186,12 @@ class OracleDriver(OracleMeta, BaseDriver):
         except oracledb.InterfaceError:
             pass
 
+    async def has_uncommitted_changes(self) -> bool:
+        """Whether the session has a transaction open — a DML or a SELECT
+        FOR UPDATE since the last COMMIT or ROLLBACK. Writes are never
+        committed for the user, and the catalog queries open none."""
+        return self._conn.transaction_in_progress
+
     async def execute(
         self, query: str, binds: list[Any] | None = None
     ) -> ReadResult | WriteResult:
