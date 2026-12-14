@@ -25,7 +25,7 @@ import logging
 from collections.abc import Awaitable, Callable
 
 from .drivers.base import DriverError
-from .protocol import ExploreItem, NodeType, SearchScope
+from .protocol import ExploreItem, ExploreSymbol, NodeType, SearchScope
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +84,49 @@ async def walk_find(
             matches,
         )
     return _dedupe(prefer_exact(matches, name))
+
+
+def find_in_symbols(
+    symbols: list[ExploreSymbol],
+    templates: dict[NodeType, list[list[str]]],
+    node_type: str,
+    name: str,
+    scopes: list[SearchScope],
+) -> list[list[str]]:
+    """Resolve a symbol against a symbol index, by the rules :func:`walk_find`
+    applies to the tree: a path matches when it fits one of *node_type*'s
+    templates under the scopes' constraints and its last segment is *name*,
+    case-insensitively. Like the walk, it goes by where a node sits rather than
+    by its reported type, so a table search also finds views.
+
+    The index may lack nodes the tree has — kinds it does not list, entries
+    cut by its size cap, Oracle synonyms — so an empty result means only "not
+    in the index", never "not in the tree".
+    """
+    kind = _as_node_type(node_type)
+    if kind is None:
+        return []
+    folded = name.casefold()
+    named = [s.path for s in symbols if s.path[-1].casefold() == folded]
+    matches: list[list[str]] = []
+    for template in templates.get(kind, []):
+        allowed = _constraints(template, templates, scopes)
+        matches += [path for path in named if _fits(path, template, allowed)]
+    return _dedupe(prefer_exact(matches, name))
+
+
+def _fits(path: list[str], template: list[str], allowed: dict[int, set[str]]) -> bool:
+    """Whether *path* is a node *template* describes, its ancestors passing the
+    scope constraints in *allowed* (see :func:`_constraints`)."""
+    if len(path) != len(template):
+        return False
+    for i, (seg, t) in enumerate(zip(path[:-1], template[:-1], strict=True)):
+        if t != WILDCARD:
+            if seg != t:
+                return False
+        elif i in allowed and seg.casefold() not in allowed[i]:
+            return False
+    return True
 
 
 def _constraints(

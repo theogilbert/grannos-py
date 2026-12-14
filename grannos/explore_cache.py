@@ -15,7 +15,7 @@ from .drivers.base import (
     ReadResult,
     WriteResult,
 )
-from .explore_find import walk_find
+from .explore_find import find_in_symbols, walk_find
 from .explore_symbols import cap_symbols, walk_symbols
 from .protocol import (
     Connection,
@@ -103,12 +103,20 @@ class CachingDriver(BaseDriver):
     ) -> list[list[str]]:
         """Resolve a symbol, preferring the find cache over any round trip.
 
-        Two passes:
+        Three passes:
 
         1. The **find cache** — this exact search, answered before and kept on
            disk. Keyed by the search itself, it serves a repeat whichever pass
            answered it the first time, and survives a restart.
-        2. The wrapped driver: its own catalog lookup where it has one, else the
+        2. The **symbol index**, when ``explore.symbols`` has already listed it
+           (it is never listed for a find). Only a match is taken: the index can
+           lack nodes the tree has — kinds it does not list, entries its size
+           cap dropped, Oracle synonyms — so a miss falls through. A truncated
+           index is used all the same; at worst it offers fewer candidates for
+           an ambiguous name. Its matches are not copied into the find cache,
+           which the index already answers as cheaply, and whose every write
+           rewrites the cache file.
+        3. The wrapped driver: its own catalog lookup where it has one, else the
            generic walk over its ``explore_list``.
 
         The walk runs on the wrapped driver rather than on this class, so a find
@@ -116,13 +124,21 @@ class CachingDriver(BaseDriver):
         questions — the list cache holds what a *path* contains, and a walk stops
         at the level it was searching, leaving everything below it unlisted — so
         a tree the user has browsed can neither settle a search nor be completed
-        by one. Every answer, from either pass, is cached under the search that
-        asked for it.
+        by one. Every answer the driver gives, from either of its passes, is
+        cached under the search that asked for it.
         """
         cached = self._cache.get_find(node_type, name, scopes)
         if cached is not None:
             logger.debug(f"explore.find cache hit for {name!r}")
             return cached
+        index = self._cache.get_symbols()
+        if index is not None:
+            paths = find_in_symbols(
+                index.symbols, self._inner.FIND_PATHS, node_type, name, scopes
+            )
+            if paths:
+                logger.debug(f"explore.find answered {name!r} from the symbol index")
+                return paths
         try:
             paths = await self._inner.explore_find(node_type, name, scopes)
         except FindNotSupported:

@@ -508,6 +508,105 @@ class TestExploreFind:
         searchable.explore_list.assert_not_awaited()
 
 
+class TestExploreFindFromSymbolIndex:
+    """A find tries the symbol index, when one is cached, before the driver;
+    only a match counts, since the index may lack nodes the tree has."""
+
+    @pytest.fixture
+    def indexed(self, inner: AsyncMock, cache: ConnectionCache) -> AsyncMock:
+        inner.FIND_PATHS = {
+            NodeType.TABLE: [["*", "*"]],
+            NodeType.COLUMN: [["*", "*", "columns", "*"]],
+        }
+        inner.explore_find.return_value = [["hr", "employees"]]
+        cache.set_symbols(
+            ExploreSymbolsResult(
+                symbols=[
+                    ExploreSymbol(
+                        path=["public", "users"],
+                        name="public.users",
+                        type=NodeType.TABLE,
+                    ),
+                    ExploreSymbol(
+                        path=["public", "users", "columns", "id"],
+                        name="public.users.id",
+                        type=NodeType.COLUMN,
+                    ),
+                ]
+            )
+        )
+        return inner
+
+    async def test_a_symbol_in_the_index_is_found_without_the_driver(
+        self, driver: CachingDriver, indexed: AsyncMock
+    ) -> None:
+        assert await driver.explore_find(NodeType.TABLE, "USERS", []) == [
+            ["public", "users"]
+        ]
+        indexed.explore_find.assert_not_awaited()
+        indexed.explore_list.assert_not_awaited()
+
+    async def test_a_symbol_missing_from_the_index_falls_back_to_the_driver(
+        self, driver: CachingDriver, indexed: AsyncMock
+    ) -> None:
+        assert await driver.explore_find(NodeType.TABLE, "employees", []) == [
+            ["hr", "employees"]
+        ]
+        indexed.explore_find.assert_awaited_once()
+
+    async def test_scopes_that_rule_out_the_index_match_fall_back_to_the_driver(
+        self, driver: CachingDriver, indexed: AsyncMock
+    ) -> None:
+        scopes = [SearchScope(name="orders", type=NodeType.TABLE)]
+        await driver.explore_find(NodeType.COLUMN, "id", scopes)
+        indexed.explore_find.assert_awaited_once_with(NodeType.COLUMN, "id", scopes)
+
+    async def test_a_truncated_index_is_still_used(
+        self, driver: CachingDriver, indexed: AsyncMock, cache: ConnectionCache
+    ) -> None:
+        index = cache.get_symbols()
+        assert index is not None
+        cache.set_symbols(ExploreSymbolsResult(symbols=index.symbols, truncated=True))
+
+        assert await driver.explore_find(NodeType.COLUMN, "id", []) == [
+            ["public", "users", "columns", "id"]
+        ]
+        indexed.explore_find.assert_not_awaited()
+
+    async def test_an_index_match_is_not_written_to_the_find_cache(
+        self, driver: CachingDriver, indexed: AsyncMock, cache: ConnectionCache
+    ) -> None:
+        """The index answers a repeat as cheaply, and a find-cache write
+        rewrites the whole cache file."""
+        await driver.explore_find(NodeType.TABLE, "users", [])
+        assert cache.get_find(NodeType.TABLE, "users", []) is None
+
+    async def test_a_find_does_not_list_the_index(
+        self, driver: CachingDriver, inner: AsyncMock
+    ) -> None:
+        """Listing it can cost thousands of list calls; only explore.symbols
+        builds it."""
+        inner.FIND_PATHS = {NodeType.TABLE: [["*"]]}
+        inner.explore_find.return_value = [["t"]]
+        await driver.explore_find(NodeType.TABLE, "t", [])
+        inner.explore_symbols.assert_not_awaited()
+
+    async def test_the_find_cache_is_preferred_over_the_index(
+        self, driver: CachingDriver, indexed: AsyncMock, cache: ConnectionCache
+    ) -> None:
+        cache.set_find(NodeType.TABLE, "users", [], [["cached", "users"]])
+        assert await driver.explore_find(NodeType.TABLE, "users", []) == [
+            ["cached", "users"]
+        ]
+
+    async def test_reset_stops_the_index_answering(
+        self, driver: CachingDriver, indexed: AsyncMock, cache: ConnectionCache
+    ) -> None:
+        cache.reset(["public"])
+        await driver.explore_find(NodeType.TABLE, "users", [])
+        indexed.explore_find.assert_awaited_once()
+
+
 class TestSymbolIndex:
     """The symbol index comes from the driver's own listing where it has one,
     else the walker, and is cached until any reset."""

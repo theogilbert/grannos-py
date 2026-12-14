@@ -1,8 +1,8 @@
 import pytest
 
 from grannos.drivers.base import DriverError
-from grannos.explore_find import ListFn, walk_find
-from grannos.protocol import ExploreItem, NodeType, SearchScope
+from grannos.explore_find import ListFn, find_in_symbols, walk_find
+from grannos.protocol import ExploreItem, ExploreSymbol, NodeType, SearchScope
 
 # A PostgreSQL-shaped tree: two schemas, an "id" column in three different
 # tables, and a "users" table present in both schemas — so the same symbol
@@ -246,3 +246,114 @@ async def test_budget_is_shared_across_a_types_templates(monkeypatch):
     monkeypatch.setattr("grannos.explore_find.MAX_LIST_CALLS", 3)
     with pytest.raises(DriverError, match="narrow the search"):
         await find(NodeType.PROPERTY, "roles", tree=NEO4J_TREE, paths=NEO4J_PATHS)
+
+
+# The PostgreSQL-shaped tree above as an index lists it: tables and views,
+# then columns. Indexes are not listed.
+PG_SYMBOLS = [
+    ExploreSymbol(path=path, name=".".join(path), type=type_)
+    for path, type_ in [
+        (["public", "users"], NodeType.TABLE),
+        (["public", "orders"], NodeType.TABLE),
+        (["public", "user_stats"], NodeType.VIEW),
+        (["app", "users"], NodeType.TABLE),
+        (["public", "users", "columns", "id"], NodeType.COLUMN),
+        (["public", "users", "columns", "name"], NodeType.COLUMN),
+        (["public", "orders", "columns", "id"], NodeType.COLUMN),
+        (["public", "orders", "columns", "user_id"], NodeType.COLUMN),
+        (["app", "users", "columns", "id"], NodeType.COLUMN),
+        (["app", "users", "columns", "token"], NodeType.COLUMN),
+    ]
+]
+
+
+def find_indexed(
+    node_type: NodeType, name: str, scopes: list[SearchScope] | None = None
+) -> list[list[str]]:
+    return find_in_symbols(PG_SYMBOLS, PG_PATHS, node_type, name, scopes or [])
+
+
+class TestFindInSymbols:
+    def test_unscoped_column_returns_every_candidate(self):
+        assert find_indexed(NodeType.COLUMN, "id") == [
+            ["public", "users", "columns", "id"],
+            ["public", "orders", "columns", "id"],
+            ["app", "users", "columns", "id"],
+        ]
+
+    def test_scopes_narrow_the_candidates(self):
+        result = find_indexed(
+            NodeType.COLUMN,
+            "id",
+            [scope("public", NodeType.SCHEMA), scope("users", NodeType.TABLE)],
+        )
+        assert result == [["public", "users", "columns", "id"]]
+
+    def test_scopes_of_one_type_are_alternatives(self):
+        result = find_indexed(
+            NodeType.COLUMN,
+            "id",
+            [scope("users", NodeType.TABLE), scope("orders", NodeType.TABLE)],
+        )
+        assert result == [
+            ["public", "users", "columns", "id"],
+            ["public", "orders", "columns", "id"],
+            ["app", "users", "columns", "id"],
+        ]
+
+    def test_scopes_match_case_insensitively(self):
+        result = find_indexed(NodeType.TABLE, "users", [scope("APP", NodeType.SCHEMA)])
+        assert result == [["app", "users"]]
+
+    def test_matches_name_case_insensitively(self):
+        assert find_indexed(NodeType.TABLE, "ORDERS") == [["public", "orders"]]
+
+    def test_table_search_finds_a_view(self):
+        assert find_indexed(NodeType.TABLE, "user_stats") == [["public", "user_stats"]]
+
+    def test_node_of_another_kind_is_not_matched(self):
+        """A column named like a table is no answer to a table search."""
+        assert find_indexed(NodeType.TABLE, "token") == []
+
+    def test_kind_missing_from_the_index_finds_nothing(self):
+        assert find_indexed(NodeType.INDEX, "users_pkey") == []
+
+    def test_unknown_node_type_finds_nothing(self):
+        assert find_in_symbols(PG_SYMBOLS, PG_PATHS, "no_such_kind", "users", []) == []
+
+    def test_exact_match_wins_over_case_insensitive_one(self):
+        symbols = [
+            ExploreSymbol(path=["a", "Users"], name="a.Users", type=NodeType.TABLE),
+            ExploreSymbol(path=["b", "users"], name="b.users", type=NodeType.TABLE),
+        ]
+        assert find_in_symbols(symbols, PG_PATHS, NodeType.TABLE, "users", []) == [
+            ["b", "users"]
+        ]
+
+    def test_literal_template_segments_must_match(self):
+        symbols = [
+            ExploreSymbol(
+                path=["entities", "Person", "properties", "name"],
+                name="Person.name",
+                type=NodeType.PROPERTY,
+            ),
+            ExploreSymbol(
+                path=["entities", "Person", "indexes", "name"],
+                name="Person.name",
+                type=NodeType.INDEX,
+            ),
+        ]
+        result = find_in_symbols(symbols, NEO4J_PATHS, NodeType.PROPERTY, "name", [])
+        assert result == [["entities", "Person", "properties", "name"]]
+
+    async def test_agrees_with_the_walk_over_the_same_tree(self):
+        searches = [
+            (NodeType.COLUMN, "id", []),
+            (NodeType.COLUMN, "id", [scope("app", NodeType.SCHEMA)]),
+            (NodeType.TABLE, "users", []),
+            (NodeType.VIEW, "user_stats", []),
+        ]
+        for node_type, name, scopes in searches:
+            assert find_indexed(node_type, name, scopes) == await find(
+                node_type, name, scopes
+            )
