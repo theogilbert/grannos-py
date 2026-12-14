@@ -114,6 +114,8 @@ Communication uses newline-delimited JSON (one message per line). See [docs/prot
 - **`explore.list`** — list child nodes in the database object tree (schemas, tables, columns, …)
 - **`explore.describe`** — describe a node: column metadata for a table, index details, and so on
 - **`explore.find`** — resolve a symbol name and node type to `explore.describe` paths, without the client searching its own cache
+- **`explore.symbols`** — list every searchable node of a connection at once, for a client to filter by name as the user types
+- **`explore.symbols_status`** — say whether that list is already cached, without listing it
 - **`explore.preview`** — return a small sample of rows for a node in the tree
 - **`explore.diagram`** — render a table and everything reachable from it by foreign key as an ASCII diagram, with regions mapping cursor positions back to `explore.describe` paths
 - **`explore.download`** — download the object at a path (or at an opaque `ref`) to a local file
