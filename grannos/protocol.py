@@ -23,7 +23,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-PROTOCOL_VERSION = "1.5"
+PROTOCOL_VERSION = "1.6"
 """Wire-protocol version this server implements, as ``"<major>.<minor>"``.
 
 Bump ``major`` for changes that break existing clients (removed/renamed
@@ -49,6 +49,7 @@ class Method(StrEnum):
     EXPLORE_LIST = "explore.list"
     EXPLORE_FIND = "explore.find"
     EXPLORE_SYMBOLS = "explore.symbols"
+    EXPLORE_SYMBOLS_STATUS = "explore.symbols_status"
     EXPLORE_DESCRIBE = "explore.describe"
     EXPLORE_PREVIEW = "explore.preview"
     EXPLORE_DIAGRAM = "explore.diagram"
@@ -884,6 +885,21 @@ class ExploreSymbolsResult:
 
 
 @dataclass
+class ExploreSymbolsStatusResult:
+    """Result of ``explore.symbols_status``: whether the connection's symbol
+    index is cached, so a client can say so without building it. Added in
+    protocol ``1.6``."""
+
+    built: bool
+    """Whether the index has been listed and is cached. While it is, a find
+    is answered from it first."""
+    truncated: bool = False
+    """Whether the cached index was cut short for size; False when not built."""
+    count: int = 0
+    """Number of symbols in the cached index; 0 when not built."""
+
+
+@dataclass
 class ExploreDescribeResult:
     """Result of ``explore.describe``."""
 
@@ -930,6 +946,7 @@ MethodResult = (
     | ExploreListResult
     | ExploreFindResult
     | ExploreSymbolsResult
+    | ExploreSymbolsStatusResult
     | ExploreDescribeResult
     | ExplorePreviewResult
     | ExploreDiagramResult

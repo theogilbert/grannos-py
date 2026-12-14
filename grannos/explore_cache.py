@@ -25,6 +25,7 @@ from .protocol import (
     ExploreItem,
     ExploreSymbol,
     ExploreSymbolsResult,
+    ExploreSymbolsStatusResult,
     FieldDescription,
     GenericRecordDescription,
     IndexDescription,
@@ -177,6 +178,15 @@ class CachingDriver(BaseDriver):
         result = ExploreSymbolsResult(symbols=symbols, truncated=walk_truncated or cut)
         self._cache.set_symbols(result)
         return result
+
+    def symbol_index_status(self) -> ExploreSymbolsStatusResult:
+        """Say whether the symbol index is cached, without listing it."""
+        index = self._cache.get_symbols()
+        if index is None:
+            return ExploreSymbolsStatusResult(built=False)
+        return ExploreSymbolsStatusResult(
+            built=True, truncated=index.truncated, count=len(index.symbols)
+        )
 
     async def explore_preview(self, path: list[str]) -> ReadResult | None:
         return await self._inner.explore_preview(path)

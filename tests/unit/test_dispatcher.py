@@ -33,6 +33,7 @@ from grannos.protocol import (
     ExploreFindResult,
     ExploreSymbol,
     ExploreSymbolsResult,
+    ExploreSymbolsStatusResult,
     ExploreItem,
     ExploreListResult,
     FieldDescription,
@@ -1102,6 +1103,66 @@ class TestExploreSymbols:
         )
         assert result == ExploreSymbolsResult(symbols=[])
         driver.reconnect.assert_awaited_once()
+
+
+class TestExploreSymbolsStatus:
+    async def test_should_report_no_index_before_one_is_listed(
+        self, connected: tuple[Dispatcher, str, AsyncMock]
+    ) -> None:
+        disp, conn_id, driver = connected
+        result = await disp.dispatch(
+            Method.EXPLORE_SYMBOLS_STATUS, {"connection_id": conn_id}, noop_progress
+        )
+        assert result == ExploreSymbolsStatusResult(built=False)
+        driver.explore_symbols.assert_not_awaited()
+
+    async def test_should_report_the_index_once_listed(
+        self, connected: tuple[Dispatcher, str, AsyncMock]
+    ) -> None:
+        disp, conn_id, driver = connected
+        driver.explore_symbols.return_value = [
+            ExploreSymbol(path=["users"], name="users", type=NodeType.TABLE)
+        ]
+        await disp.dispatch(
+            Method.EXPLORE_SYMBOLS, {"connection_id": conn_id}, noop_progress
+        )
+        result = await disp.dispatch(
+            Method.EXPLORE_SYMBOLS_STATUS, {"connection_id": conn_id}, noop_progress
+        )
+        assert result == ExploreSymbolsStatusResult(built=True, count=1)
+
+    async def test_should_report_no_index_after_a_reset(
+        self, connected: tuple[Dispatcher, str, AsyncMock]
+    ) -> None:
+        disp, conn_id, driver = connected
+        driver.explore_symbols.return_value = []
+        await disp.dispatch(
+            Method.EXPLORE_SYMBOLS, {"connection_id": conn_id}, noop_progress
+        )
+        await disp.dispatch(
+            Method.EXPLORE_LIST,
+            {"connection_id": conn_id, "path": [], "reset_cache": True},
+            noop_progress,
+        )
+        result = await disp.dispatch(
+            Method.EXPLORE_SYMBOLS_STATUS, {"connection_id": conn_id}, noop_progress
+        )
+        assert result == ExploreSymbolsStatusResult(built=False)
+
+    async def test_should_not_reopen_an_idle_closed_connection(
+        self, dispatcher: Dispatcher, mock_driver: AsyncMock
+    ) -> None:
+        r = await dispatcher.dispatch(
+            Method.CONNECT, {"driver": "mock", "idle_timeout": 0.05}, noop_progress
+        )
+        assert isinstance(r, ConnectResult)
+        await asyncio.sleep(0.15)
+        await dispatcher.dispatch(
+            Method.EXPLORE_SYMBOLS_STATUS,
+            {"connection_id": r.connection_id},
+            noop_progress,
+        )
+        mock_driver.reconnect.assert_not_awaited()
 
 
 class TestExploreDescribe:

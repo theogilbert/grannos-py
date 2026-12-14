@@ -37,6 +37,7 @@ from .protocol import (
     ExploreListResult,
     ExplorePreviewResult,
     ExploreSymbolsResult,
+    ExploreSymbolsStatusResult,
     Method,
     MethodResult,
     OkResult,
@@ -338,7 +339,10 @@ class Dispatcher:
             case _ if method in self._conn_handlers:
                 conn = self._require_conn(params)
                 async with conn:
-                    await conn.reopen_if_idle_closed()
+                    if method != Method.EXPLORE_SYMBOLS_STATUS:
+                        # A status reads only the cache: it must not wake a
+                        # connection the idle timer closed.
+                        await conn.reopen_if_idle_closed()
                     if (
                         method not in (Method.EXECUTE_FETCH, Method.EXECUTE_CLOSE)
                         and conn.result is not None
@@ -364,6 +368,7 @@ class Dispatcher:
             Method.EXPLORE_LIST: self._handle_explore_list,
             Method.EXPLORE_FIND: self._handle_explore_find,
             Method.EXPLORE_SYMBOLS: self._handle_explore_symbols,
+            Method.EXPLORE_SYMBOLS_STATUS: self._handle_explore_symbols_status,
             Method.EXPLORE_DESCRIBE: self._handle_explore_describe,
             Method.EXPLORE_PREVIEW: self._handle_explore_preview,
             Method.EXPLORE_DIAGRAM: self._handle_explore_diagram,
@@ -610,6 +615,14 @@ class Dispatcher:
         return await self._reconnect_and_retry(
             conn, conn.driver.symbol_index, send_progress
         )
+
+    async def _handle_explore_symbols_status(
+        self,
+        conn: Connection,
+        _params: dict[str, Any],
+        _send_progress: ProgressCallback,
+    ) -> ExploreSymbolsStatusResult:
+        return conn.driver.symbol_index_status()
 
     async def _handle_explore_describe(
         self,
