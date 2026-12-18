@@ -197,6 +197,31 @@ the line is stripped before the query is sent, wherever a term could start
 (`a--b` stays one term). Dev Tools takes Kibana Console's `#` and `//` line
 comments and `/* ... */` blocks; ES|QL has `//` and `/* ... */` natively.
 
+**Query parameters (Dev Tools mode):** grannos.nvim fills in
+`{{name}}` (one value) and `{{name[]}}` (a list) placeholders when the
+request runs, through a form. Elasticsearch has no bind parameters, so each
+value is written into the request text, encoded for where it stands:
+
+- in the path or query string — URL-encoded (`*` and `,` kept, for index
+  patterns and lists); a list is joined with commas.
+- as a JSON value, `"size": {{n}}` — a number, `true`, `false` or `null` as
+  typed, anything else a quoted string; a list becomes an array.
+- inside a JSON string, `"{{status}}"` — escaped as string content; a list is
+  joined with commas. Quote a placeholder to always send a string.
+
+A comment line (`#` or `//`) starting with a placeholder declares it: the text
+after it describes the field, and a trailing `= a | b | c` lists the values
+the form offers. A placeholder inside a comment is left as written.
+
+```
+# {{index}}: Index to search = orders | products
+# {{statuses[]}}: Statuses
+GET /{{index}}/_search
+{"size": {{n}}, "query": {"terms": {"status": {{statuses[]}}}}}
+```
+
+Lucene and ES|QL queries take no placeholders.
+
 **Time range and sorting:** five session settings — changeable any time via
 `session.set`, no reconnect needed — apply to every Lucene and ES|QL query.
 Dev Tools queries are sent exactly as written.
